@@ -38,7 +38,7 @@ Sketch of the panel in English (agent and model names are examples):
 
 You need Paseo 0.12 or later (tested on 0.13.0-beta.1).
 
-From GitHub, if you have access to the repository:
+From GitHub:
 
 ```bash
 paseo plugin add https://github.com/sPablorc/paseo-sesiones.git

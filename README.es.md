@@ -38,7 +38,7 @@ Esquema del panel en español (los nombres de agentes y modelos son de ejemplo):
 
 Necesitas Paseo 0.12 o posterior (probado en 0.13.0-beta.1).
 
-Desde GitHub, si tienes acceso al repositorio:
+Desde GitHub:
 
 ```bash
 paseo plugin add https://github.com/sPablorc/paseo-sesiones.git
