@@ -8,7 +8,10 @@
       "description": "Muestra tus agentes agrupados por lo que necesitan de ti y abre cualquiera de un clic, también los archivados."
     }
   },
-  "media": [],
+  "media": [
+    "assets/screenshot.png",
+    "assets/panel.png"
+  ],
   "requirements": {
     "paseo": ">=0.12.0"
   }
