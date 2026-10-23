@@ -1,0 +1,130 @@
+# Sessions for Paseo
+
+*English · [Español](README.es.md)*
+
+A [Paseo](https://paseo.sh) plugin that adds a **Sessions** panel listing all your agents, sorted by
+what they need from you. At a glance you see which agent is waiting for a permission, which one
+failed, which one finished and you haven't reviewed yet, and which ones are still working. Click a
+row to open its tab, even if the agent was archived.
+
+It works with any agent provider you use in Paseo, and it shows in English or Spanish depending on
+your system language.
+
+## What it looks like
+
+Sketch of the panel in English (agent and model names are examples):
+
+```
+  [ This workspace ]   All
+
+  ▾ NEEDS ATTENTION  2
+  ┃ Fix the API tests                           Permission
+  ┃ Permission pending · 3 min ago
+  ┃ Review the signup form                      Done
+  ┃ Finished, not reviewed · now
+
+  ▾ IN PROGRESS  1
+  ┃ Migrate the database                        Working
+  ┃ Model X · 1 min ago
+
+  ▾ IDLE  1
+  ┃ Document the deployment                     Idle
+  ┃ Model Y · 2 h ago
+
+  ▸ RECENTLY ARCHIVED  12
+```
+
+## Installation
+
+You need Paseo 0.12 or later (tested on 0.13.0-beta.1).
+
+From GitHub, if you have access to the repository:
+
+```bash
+paseo plugin add https://github.com/sPablorc/paseo-sesiones.git
+```
+
+From a folder, for example after downloading and unzipping the ZIP:
+
+```bash
+paseo plugin add /path/to/paseo-sesiones
+```
+
+When you install it, Paseo warns that the plugin's code runs unsandboxed on the daemon's machine. To
+update it, `paseo plugin update sesiones`. To remove it, `paseo plugin remove sesiones`.
+
+## Where to find the panel
+
+Open any workspace, open Paseo's Command Center and choose **Open sessions panel**. The panel shows
+up in the workspace's Explorer with the title **Sessions**. It can also be placed in the main area of
+the workspace.
+
+## How to use it
+
+At the top there is a switch:
+
+- **This workspace** shows only the agents of the workspace where the panel is open.
+- **All** shows those of every workspace on every host connected to the app, with the host (if there
+  is more than one) and the project of each agent.
+
+Agents are split into four groups, which you collapse and expand by clicking their title:
+
+| Group | What it contains |
+|---|---|
+| Needs attention | Agents waiting for you: a pending permission, an error, or a finished turn you haven't opened yet |
+| In progress | Agents working right now |
+| Idle | Agents that are neither doing anything nor waiting for anything |
+| Recently archived | The 40 most recently archived agents. Starts collapsed |
+
+Each row shows the agent's title and, below it, why it is in that group or, if there is no reason,
+the name of its model, plus how long ago it last changed. The label on the right shows the state,
+and the row's border repeats it with the status colors of Paseo's theme: warning for Working, error
+for Permission and Error, success for Done, and gray for Idle and Archived. The panel updates by
+itself as the agents change.
+
+Clicking a row opens that agent's tab and highlights the row. If the agent was archived, the plugin
+unarchives it first, which reloads its conversation without sending it any message, and then opens
+the tab. Meanwhile the row says **Restoring**, and if something fails the reason appears below the
+row.
+
+If a connected host is down, the bottom of the panel says so.
+
+The language is picked when the app loads: the first of your preferred system languages that is
+English or Spanish. If neither is among them, it shows in English.
+
+## What it does and doesn't do
+
+It only reads the list of agents and the model names from the connected hosts. The only thing it
+changes is the archive state of an archived agent when you click it, so that it can be opened. It
+never sends messages to any agent or touches its configuration.
+
+## Limitations
+
+- It lists up to 200 agents per host, the most recent ones.
+- Paseo doesn't tell the plugin which tab you have focused, so the highlighted row is the last one
+  you opened from the panel, not necessarily the one you are looking at.
+- Listing doesn't require installing the plugin on every host, because it uses the app's
+  connection. Unarchiving, however, is done by the daemon where the plugin is installed, so it may
+  fail for an archived agent from another host. In that case the reason shows below the row.
+- Paseo's plugin API can't unarchive yet, so the plugin uses the Paseo CLI that comes with the
+  daemon: the npm one, or the one bundled inside the desktop app. It doesn't need to be on your
+  `PATH`. It reuses the CLI's connection, so each unarchive takes about 150 ms. If that fails, it
+  runs `paseo agent reload`, which works the same but takes about 2 s. If it can't find the CLI at
+  all, the row says "Paseo CLI not found" and the rest of the panel keeps working.
+
+## Development
+
+```bash
+npm install
+npm run typecheck
+paseo plugin add /path/to/paseo-sesiones
+paseo plugin reload sesiones   # after every change
+paseo plugin logs sesiones
+```
+
+Layout:
+
+- `index.client.tsx` registers the panel and the Command Center entry.
+- `client/sesiones.tsx` is the panel and `client/textos.ts` holds its English and Spanish texts.
+- `index.server.ts` and `server/desarchivar.ts` do the unarchiving on the daemon.
+- `shared/desarchivar.ts` defines the call between the panel and the daemon.

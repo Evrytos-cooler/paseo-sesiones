@@ -1,0 +1,15 @@
+{
+  "id": "sesiones",
+  "name": "Sessions",
+  "description": "Shows your agents grouped by what they need from you and opens any of them in one click, archived ones included.",
+  "translations": {
+    "es": {
+      "name": "Sesiones",
+      "description": "Muestra tus agentes agrupados por lo que necesitan de ti y abre cualquiera de un clic, también los archivados."
+    }
+  },
+  "media": [],
+  "requirements": {
+    "paseo": ">=0.12.0"
+  }
+}

@@ -1,0 +1,488 @@
+import { getPaseoClient, type PluginWorkspacePanelProps, useHosts, useRpc } from "@getpaseo/plugin/client";
+import { useCallback, useEffect, useMemo, useState } from "react";
+import { Pressable, ScrollView, Text, View } from "react-native";
+import { desarchivar } from "../shared/desarchivar";
+import { T } from "./textos";
+
+// Lista de sesiones por estado: arriba las que esperan algo de ti, luego las
+// que trabajan, las que están en reposo y, plegadas, las archivadas.
+
+interface Sesion {
+  clave: string;
+  id: string;
+  serverId: string;
+  host: string;
+  workspaceId: string | null;
+  lugar: string | null;
+  title: string | null;
+  status: string;
+  cwd: string;
+  model: string | null;
+  updatedAt: string;
+  archivedAt: string | null;
+  requiresAttention: boolean;
+  attentionReason: "finished" | "error" | "permission" | null;
+  permisos: number;
+}
+
+type Snapshot = {
+  id: string;
+  title: string | null;
+  status: string;
+  cwd: string;
+  model?: string | null;
+  workspaceId?: string;
+  updatedAt: string;
+  archivedAt?: string | null;
+  requiresAttention?: boolean;
+  attentionReason?: "finished" | "error" | "permission" | null;
+  pendingPermissions?: readonly unknown[];
+  internal?: boolean;
+};
+
+type Lugar = { projectName: string; workspaceName?: string | null } | null | undefined;
+
+// "mi-app / main"; si el workspace se llama como el proyecto, solo el proyecto.
+function lugarDe(p: Lugar): string | null {
+  if (!p) return null;
+  const w = p.workspaceName?.trim();
+  return w && w !== p.projectName ? `${p.projectName} / ${w}` : p.projectName;
+}
+
+type PluginTheme = PluginWorkspacePanelProps["theme"];
+
+type Estado = "trabajando" | "permiso" | "error" | "listo" | "reposo" | "archivada";
+
+const MAX_ARCHIVADAS = 40;
+
+function aSesion(agent: Snapshot, serverId: string, host: string, lugar: string | null): Sesion {
+  return {
+    clave: `${serverId}:${agent.id}`,
+    id: agent.id,
+    serverId,
+    host,
+    workspaceId: agent.workspaceId ?? null,
+    lugar,
+    title: agent.title,
+    status: agent.status,
+    cwd: agent.cwd,
+    model: agent.model ?? null,
+    updatedAt: agent.updatedAt,
+    archivedAt: agent.archivedAt ?? null,
+    requiresAttention: agent.requiresAttention ?? false,
+    attentionReason: agent.attentionReason ?? null,
+    permisos: agent.pendingPermissions?.length ?? 0,
+  };
+}
+
+function estado(s: Sesion): Estado {
+  if (s.archivedAt) return "archivada";
+  if (s.permisos > 0 || s.attentionReason === "permission") return "permiso";
+  if (s.status === "error" || s.attentionReason === "error") return "error";
+  if (s.status === "running" || s.status === "initializing") return "trabajando";
+  if (s.requiresAttention) return "listo";
+  return "reposo";
+}
+
+function colorDe(e: Estado, theme: PluginTheme): string {
+  switch (e) {
+    case "trabajando":
+      return theme.colors.statusWarning;
+    case "permiso":
+    case "error":
+      return theme.colors.statusDanger;
+    case "listo":
+      return theme.colors.statusSuccess;
+    case "reposo":
+      return theme.colors.foregroundMuted;
+    case "archivada":
+      return theme.colors.border;
+  }
+}
+
+// Tinte translúcido de un color hex del tema; si no es #rrggbb, sin tinte.
+function tinte(color: string, alfa: string): string {
+  return /^#[0-9a-f]{6}$/i.test(color) ? `${color}${alfa}` : "transparent";
+}
+
+function hace(iso: string, ahora: number): string {
+  const s = Math.max(0, Math.round((ahora - Date.parse(iso)) / 1000));
+  if (s < 60) return T.ahora;
+  if (s < 3600) return T.haceMin(Math.floor(s / 60));
+  if (s < 86400) return T.haceH(Math.floor(s / 3600));
+  return T.haceD(Math.floor(s / 86400));
+}
+
+function motivo(s: Sesion, e: Estado): string | null {
+  if (e === "permiso") return s.permisos > 1 ? T.permisosPendientes(s.permisos) : T.permisoPendiente;
+  if (e === "error") return T.haFallado;
+  if (e === "listo") return T.terminadoSinRevisar;
+  return null;
+}
+
+// Una suscripción al directorio de agentes por cada host conectado en la app.
+// getPaseoClient reutiliza la conexión de la app: no hace falta el plugin en los otros daemons.
+function useSesionesDeHost(serverId: string, host: string, activo: boolean): Map<string, Sesion> {
+  const [sesiones, setSesiones] = useState<Map<string, Sesion>>(() => new Map());
+
+  useEffect(() => {
+    if (!activo) return undefined;
+    const vida = new AbortController();
+    let soltar: (() => void) | undefined;
+    const cargar = (entries: readonly { agent: Snapshot; project?: Lugar }[]) => {
+      const m = new Map<string, Sesion>();
+      for (const { agent, project } of entries)
+        if (!agent.internal) m.set(agent.id, aSesion(agent, serverId, host, lugarDe(project)));
+      setSesiones(m);
+    };
+    getPaseoClient(serverId)
+      .agents.list({
+        subscribe: {},
+        includeBackground: true,
+        filter: { includeArchived: true, includeBackground: true },
+        sort: [{ key: "updated_at", direction: "desc" }],
+        page: { limit: 200 },
+        signal: vida.signal,
+      })
+      .then((resultado) => {
+        if (vida.signal.aborted) return undefined;
+        cargar(resultado.entries);
+        soltar = resultado.subscription.subscribe({
+          snapshot: ({ entries }) => cargar(entries),
+          update: (message) => {
+            if (message.type !== "agent_update") return;
+            const u = message.payload;
+            setSesiones((prev) => {
+              const m = new Map(prev);
+              if (u.kind === "upsert") {
+                if (u.agent.internal) m.delete(u.agent.id);
+                // Un upsert puede venir sin proyecto: se conserva el que ya teníamos.
+                else m.set(u.agent.id, aSesion(u.agent, serverId, host, lugarDe(u.project) ?? prev.get(u.agent.id)?.lugar ?? null));
+              } else {
+                m.delete(u.agentId);
+              }
+              return m;
+            });
+          },
+        });
+        return undefined;
+      })
+      .catch((error: unknown) => {
+        if (!vida.signal.aborted) console.error(`[sesiones] could not subscribe to the agents of ${host}`, error);
+      });
+    return () => {
+      vida.abort();
+      soltar?.();
+    };
+  }, [serverId, host, activo]);
+
+  return activo ? sesiones : VACIO;
+}
+
+const VACIO = new Map<string, Sesion>();
+
+// Nombre legible de cada modelo tal como lo da su proveedor en ese host. Sin él se muestra el id.
+function useNombresDeModelo(serverId: string, activo: boolean): Map<string, string> {
+  const [nombres, setNombres] = useState<Map<string, string>>(() => new Map());
+
+  useEffect(() => {
+    if (!activo) return undefined;
+    let vivo = true;
+    getPaseoClient(serverId)
+      .providers.waitForReady()
+      .then(({ entries }) => {
+        if (!vivo) return;
+        const m = new Map<string, string>();
+        for (const proveedor of entries)
+          for (const modelo of proveedor.models ?? []) {
+            m.set(modelo.id, modelo.label);
+            for (const alias of modelo.aliases ?? []) m.set(alias, modelo.label);
+          }
+        setNombres(m);
+      })
+      .catch((error: unknown) => {
+        if (vivo) console.error(`[sesiones] no model names from ${serverId}`, error);
+      });
+    return () => {
+      vivo = false;
+    };
+  }, [serverId, activo]);
+
+  return nombres;
+}
+
+// Cada host monta su propio componente invisible para poder usar hooks por host.
+function Fuente({
+  serverId,
+  host,
+  activo,
+  onCambio,
+}: {
+  serverId: string;
+  host: string;
+  activo: boolean;
+  onCambio: (serverId: string, sesiones: Map<string, Sesion>) => void;
+}) {
+  const crudas = useSesionesDeHost(serverId, host, activo);
+  const nombres = useNombresDeModelo(serverId, activo);
+  const sesiones = useMemo(() => {
+    if (nombres.size === 0) return crudas;
+    const m = new Map<string, Sesion>();
+    for (const [id, s] of crudas) {
+      const nombre = s.model ? nombres.get(s.model) : undefined;
+      m.set(id, nombre ? { ...s, model: nombre } : s);
+    }
+    return m;
+  }, [crudas, nombres]);
+  useEffect(() => onCambio(serverId, sesiones), [serverId, sesiones, onCambio]);
+  useEffect(() => () => onCambio(serverId, VACIO), [serverId, onCambio]);
+  return null;
+}
+
+function useAhora(): number {
+  const [ahora, setAhora] = useState(() => Date.now());
+  useEffect(() => {
+    const t = setInterval(() => setAhora(Date.now()), 30_000);
+    return () => clearInterval(t);
+  }, []);
+  return ahora;
+}
+
+export function SesionesPanel({ theme, layout, navigation, host, workspaceId }: PluginWorkspacePanelProps) {
+  const hostsApp = useHosts();
+  // Sin lista de hosts (cliente antiguo), al menos el del panel.
+  const hosts = hostsApp.length > 0 ? hostsApp : [{ serverId: host.id, label: host.label, status: "online" as const }];
+  const [porHost, setPorHost] = useState<Record<string, Map<string, Sesion>>>({});
+  const onCambio = useCallback((serverId: string, m: Map<string, Sesion>) => {
+    setPorHost((prev) => (prev[serverId] === m ? prev : { ...prev, [serverId]: m }));
+  }, []);
+  const sesiones = useMemo(() => {
+    const m = new Map<string, Sesion>();
+    for (const h of hosts) for (const s of porHost[h.serverId]?.values() ?? []) m.set(s.clave, s);
+    return m;
+  }, [porHost, hosts]);
+  const varios = useMemo(() => new Set([...sesiones.values()].map((s) => s.serverId)).size > 1, [sesiones]);
+  const caidos = hosts.filter((h) => h.status !== "online");
+  const ahora = useAhora();
+  // Secciones plegadas; las archivadas empiezan plegadas.
+  const [plegadas, setPlegadas] = useState<Record<string, boolean>>({ archivadas: true });
+  const alternar = (clave: string) => setPlegadas((p) => ({ ...p, [clave]: !p[clave] }));
+  // El SDK no dice qué pestaña está enfocada: se marca la última abierta desde aquí.
+  const [abierta, setAbierta] = useState<string | null>(null);
+  const [alcance, setAlcance] = useState<"workspace" | "todos">("workspace");
+  // Una archivada no se abre con openAgent: Paseo la ignora. Se desarchiva primero en el
+  // daemon (RPC del plugin) y luego se abre. Mientras, la fila dice "Recuperando".
+  const desarchivarRpc = useRpc(desarchivar);
+  const [recuperando, setRecuperando] = useState<string | null>(null);
+  const [fallos, setFallos] = useState<Record<string, string>>({});
+  const abrir = async (s: Sesion) => {
+    setAbierta(s.clave);
+    if (!s.archivedAt) {
+      navigation?.openAgent({ agentId: s.id, serverId: s.serverId });
+      return;
+    }
+    if (recuperando) return;
+    setRecuperando(s.clave);
+    setFallos(({ [s.clave]: _, ...resto }) => resto);
+    try {
+      const r = await desarchivarRpc({ agentId: s.id });
+      if (r.ok) navigation?.openAgent({ agentId: s.id, serverId: s.serverId });
+      else setFallos((f) => ({ ...f, [s.clave]: r.error ?? T.noRecuperada }));
+    } catch (error: unknown) {
+      setFallos((f) => ({ ...f, [s.clave]: error instanceof Error ? error.message : String(error) }));
+    } finally {
+      setRecuperando(null);
+    }
+  };
+
+  const grupos = useMemo(() => {
+    const todas = [...sesiones.values()]
+      .filter((s) => alcance === "todos" || s.workspaceId === workspaceId)
+      .sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt));
+    const por = (...es: Estado[]) => todas.filter((s) => es.includes(estado(s)));
+    return {
+      esperan: por("permiso", "error", "listo"),
+      trabajan: por("trabajando"),
+      reposo: por("reposo"),
+      archivadas: por("archivada").slice(0, MAX_ARCHIVADAS),
+    };
+  }, [sesiones, alcance, workspaceId]);
+
+  const st = useMemo(
+    () => ({
+      root: { flex: 1, backgroundColor: theme.colors.surface0 },
+      content: { padding: layout.compact ? 8 : 10, gap: 4 },
+      selector: {
+        flexDirection: "row" as const,
+        gap: 2,
+        padding: 2,
+        borderRadius: 7,
+        backgroundColor: theme.colors.surface1,
+        marginTop: 2,
+      },
+      opcion: { flex: 1, paddingVertical: 5, borderRadius: 5, alignItems: "center" as const },
+      opcionActiva: { backgroundColor: theme.colors.surface2 },
+      opcionTexto: { color: theme.colors.foregroundMuted, fontSize: 12, fontWeight: "600" as const },
+      opcionTextoActiva: { color: theme.colors.foreground },
+      cabecera: {
+        flexDirection: "row" as const,
+        alignItems: "center" as const,
+        gap: 6,
+        marginTop: 14,
+        marginBottom: 4,
+        paddingHorizontal: 4,
+      },
+      cabeceraTexto: {
+        color: theme.colors.foregroundMuted,
+        fontSize: 11,
+        fontWeight: "700" as const,
+        letterSpacing: 0.6,
+        textTransform: "uppercase" as const,
+      },
+      contador: {
+        color: theme.colors.foregroundMuted,
+        fontSize: 10,
+        fontWeight: "700" as const,
+        paddingHorizontal: 6,
+        paddingVertical: 1,
+        borderRadius: 8,
+        backgroundColor: theme.colors.surface2,
+        overflow: "hidden" as const,
+      },
+      fila: {
+        flexDirection: "row" as const,
+        alignItems: "center" as const,
+        gap: 8,
+        paddingVertical: 7,
+        paddingLeft: 9,
+        paddingRight: 8,
+        borderRadius: 6,
+        borderLeftWidth: 3,
+      },
+      textos: { flex: 1, minWidth: 0, gap: 1 },
+      titulo: { color: theme.colors.foreground, fontSize: 13, fontWeight: "500" as const },
+      detalle: { color: theme.colors.foregroundMuted, fontSize: 11 },
+      pildora: {
+        fontSize: 10,
+        fontWeight: "700" as const,
+        paddingHorizontal: 7,
+        paddingVertical: 2,
+        borderRadius: 9,
+        overflow: "hidden" as const,
+      },
+      vacio: { color: theme.colors.foregroundMuted, fontSize: 12, paddingHorizontal: 6, fontStyle: "italic" as const },
+
+    }),
+    [theme, layout.compact],
+  );
+
+  const fila = (s: Sesion) => {
+    const e = estado(s);
+    const c = colorDe(e, theme);
+    const nombre = s.title?.trim() || s.id.slice(0, 7);
+    const archivada = e === "archivada";
+    const marcada = abierta === s.clave;
+    const donde = alcance === "todos" ? [varios ? s.host : null, s.lugar] : [];
+    const detalle = [...donde, motivo(s, e) ?? s.model].filter(Boolean).join(" · ");
+    const cuando = hace(s.archivedAt ?? s.updatedAt, ahora);
+    const enCurso = recuperando === s.clave;
+    const fallo = fallos[s.clave];
+    return (
+      <Pressable
+        key={s.clave}
+        accessibilityRole="button"
+        accessibilityLabel={T.abrirSesion(nombre, T.estado[e])}
+        disabled={!navigation}
+        onPress={() => void abrir(s)}
+        style={({ pressed }) => [
+          st.fila,
+          {
+            borderLeftColor: c,
+            backgroundColor: pressed
+              ? theme.colors.surface2
+              : marcada
+                ? theme.colors.surface1
+                : tinte(c, archivada ? "00" : "14"),
+            opacity: archivada && !enCurso ? 0.6 : 1,
+          },
+          marcada ? { borderWidth: 1, borderLeftWidth: 3, borderColor: theme.colors.accent, borderLeftColor: c } : null,
+        ]}
+      >
+        <View style={st.textos}>
+          <Text style={st.titulo} numberOfLines={1}>
+            {nombre}
+          </Text>
+          <Text style={[st.detalle, motivo(s, e) ? { color: c, fontWeight: "600" } : null]} numberOfLines={1}>
+            {detalle ? `${detalle} · ${cuando}` : cuando}
+          </Text>
+          {fallo ? (
+            <Text style={[st.detalle, { color: theme.colors.statusDanger }]} numberOfLines={2}>
+              {T.noRecuperada}: {fallo}
+            </Text>
+          ) : null}
+        </View>
+        <Text style={[st.pildora, { color: c, backgroundColor: tinte(c, "26") }]}>{enCurso ? T.recuperando : T.estado[e]}</Text>
+      </Pressable>
+    );
+  };
+
+  const seccion = (titulo: string, lista: Sesion[], clave: string, vacio: string) => {
+    const plegada = plegadas[clave] ?? false;
+    return (
+      <View key={clave}>
+        <Pressable
+          accessibilityRole="button"
+          accessibilityState={{ expanded: !plegada }}
+          accessibilityLabel={plegada ? T.desplegar(titulo) : T.plegar(titulo)}
+          onPress={() => alternar(clave)}
+          style={({ pressed }) => [st.cabecera, pressed ? { opacity: 0.6 } : null]}
+        >
+          <Text style={[st.cabeceraTexto, { width: 10 }]}>{plegada ? "▸" : "▾"}</Text>
+          <Text style={st.cabeceraTexto}>{titulo}</Text>
+          <Text style={st.contador}>{lista.length}</Text>
+        </Pressable>
+        {plegada ? null : lista.length === 0 ? (
+          <Text style={st.vacio}>{vacio}</Text>
+        ) : (
+          <View style={{ gap: 4 }}>{lista.map(fila)}</View>
+        )}
+      </View>
+    );
+  };
+
+  return (
+    <ScrollView style={st.root} contentContainerStyle={st.content}>
+      {hosts.map((h) => (
+        <Fuente key={h.serverId} serverId={h.serverId} host={h.label} activo={h.status === "online"} onCambio={onCambio} />
+      ))}
+      <View style={st.selector}>
+        {(
+          [
+            ["workspace", T.esteWorkspace],
+            ["todos", T.todos],
+          ] as const
+        ).map(([valor, texto]) => {
+          const activa = alcance === valor;
+          return (
+            <Pressable
+              key={valor}
+              accessibilityRole="button"
+              accessibilityState={{ selected: activa }}
+              onPress={() => setAlcance(valor)}
+              style={[st.opcion, activa ? st.opcionActiva : null]}
+            >
+              <Text style={[st.opcionTexto, activa ? st.opcionTextoActiva : null]}>{texto}</Text>
+            </Pressable>
+          );
+        })}
+      </View>
+      {seccion(T.activas, grupos.esperan, "activas", T.nadaPendiente)}
+      {seccion(T.enProgreso, grupos.trabajan, "progreso", T.ninguna)}
+      {seccion(T.enReposo, grupos.reposo, "reposo", T.ninguna)}
+      {seccion(T.archivadas, grupos.archivadas, "archivadas", T.ninguna)}
+      {caidos.length > 0 ? (
+        <Text style={[st.vacio, { marginTop: 12 }]}>{T.sinConexion}: {caidos.map((h) => h.label).join(", ")}</Text>
+      ) : null}
+    </ScrollView>
+  );
+}
