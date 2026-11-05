@@ -67,20 +67,7 @@ At the top there is a switch:
 - **All** shows those of every workspace on every host connected to the app, with the host (if there
   is more than one) and the project of each agent.
 
-Agents are split into four groups, which you collapse and expand by clicking their title:
-
-| Group | What it contains |
-|---|---|
-| Needs attention | Agents waiting for you: a pending permission, an error, or a finished turn you haven't opened yet |
-| In progress | Agents working right now |
-| Idle | Agents that are neither doing anything nor waiting for anything |
-| Recently archived | The 40 most recently archived agents. Starts collapsed |
-
-Each row shows the agent's title and, below it, why it is in that group or, if there is no reason,
-the name of its model, plus how long ago it last changed. The label on the right shows the state,
-and the row's border repeats it with the status colors of Paseo's theme: warning for Working, error
-for Permission and Error, success for Done, and gray for Idle and Archived. The panel updates by
-itself as the agents change.
+In this local version, All is selected by default. Active sessions are grouped by workspace and each group starts expanded. Groups and sessions are ordered by recent activity. Workspaces with identical names stay separate by workspace ID and host. Each row keeps its status badge. Recently archived sessions stay in a separate collapsed section. This workspace shows a flat list for the panel's own workspace.
 
 Clicking a row opens that agent's tab and highlights the row. If the agent was archived, the plugin
 unarchives it first, which reloads its conversation without sending it any message, and then opens

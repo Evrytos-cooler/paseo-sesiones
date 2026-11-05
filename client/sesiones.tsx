@@ -3,9 +3,9 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import { Pressable, ScrollView, Text, View } from "react-native";
 import { desarchivar } from "../shared/desarchivar";
 import { T } from "./textos";
+import { groupWorkspaceSessions } from "./workspace-groups";
 
-// Lista de sesiones por estado: arriba las que esperan algo de ti, luego las
-// que trabajan, las que están en reposo y, plegadas, las archivadas.
+// Sesiones agrupadas por workspace; el estado permanece en cada fila.
 
 interface Sesion {
   clave: string;
@@ -269,7 +269,7 @@ export function SesionesPanel({ theme, layout, navigation, host, workspaceId }: 
   const alternar = (clave: string) => setPlegadas((p) => ({ ...p, [clave]: !p[clave] }));
   // El SDK no dice qué pestaña está enfocada: se marca la última abierta desde aquí.
   const [abierta, setAbierta] = useState<string | null>(null);
-  const [alcance, setAlcance] = useState<"workspace" | "todos">("workspace");
+  const [alcance, setAlcance] = useState<"workspace" | "todos">("todos");
   // Una archivada no se abre con openAgent: Paseo la ignora. Se desarchiva primero en el
   // daemon (RPC del plugin) y luego se abre. Mientras, la fila dice "Recuperando".
   const desarchivarRpc = useRpc(desarchivar);
@@ -297,16 +297,15 @@ export function SesionesPanel({ theme, layout, navigation, host, workspaceId }: 
 
   const grupos = useMemo(() => {
     const todas = [...sesiones.values()]
-      .filter((s) => alcance === "todos" || s.workspaceId === workspaceId)
+      .filter((s) => alcance === "todos" || (s.serverId === host.id && s.workspaceId === workspaceId))
       .sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt));
-    const por = (...es: Estado[]) => todas.filter((s) => es.includes(estado(s)));
+    const actuales = todas.filter((s) => !s.archivedAt);
     return {
-      esperan: por("permiso", "error", "listo"),
-      trabajan: por("trabajando"),
-      reposo: por("reposo"),
-      archivadas: por("archivada").slice(0, MAX_ARCHIVADAS),
+      actuales,
+      workspaces: groupWorkspaceSessions(actuales),
+      archivadas: todas.filter((s) => s.archivedAt).slice(0, MAX_ARCHIVADAS),
     };
-  }, [sesiones, alcance, workspaceId]);
+  }, [sesiones, alcance, workspaceId, host.id]);
 
   const st = useMemo(
     () => ({
@@ -337,7 +336,6 @@ export function SesionesPanel({ theme, layout, navigation, host, workspaceId }: 
         fontSize: 11,
         fontWeight: "700" as const,
         letterSpacing: 0.6,
-        textTransform: "uppercase" as const,
       },
       contador: {
         color: theme.colors.foregroundMuted,
@@ -438,7 +436,7 @@ export function SesionesPanel({ theme, layout, navigation, host, workspaceId }: 
           style={({ pressed }) => [st.cabecera, pressed ? { opacity: 0.6 } : null]}
         >
           <Text style={[st.cabeceraTexto, { width: 10 }]}>{plegada ? "▸" : "▾"}</Text>
-          <Text style={st.cabeceraTexto}>{titulo}</Text>
+          <Text style={[st.cabeceraTexto, { flex: 1, minWidth: 0 }]} numberOfLines={1}>{titulo}</Text>
           <Text style={st.contador}>{lista.length}</Text>
         </Pressable>
         {plegada ? null : lista.length === 0 ? (
@@ -476,9 +474,17 @@ export function SesionesPanel({ theme, layout, navigation, host, workspaceId }: 
           );
         })}
       </View>
-      {seccion(T.activas, grupos.esperan, "activas", T.nadaPendiente)}
-      {seccion(T.enProgreso, grupos.trabajan, "progreso", T.ninguna)}
-      {seccion(T.enReposo, grupos.reposo, "reposo", T.ninguna)}
+      {alcance === "todos" ? (
+        grupos.workspaces.length === 0 ? (
+          <Text style={st.vacio}>{T.ninguna}</Text>
+        ) : grupos.workspaces.map((group) =>
+          seccion(varios ? `${group.host} · ${group.title}` : group.title, group.sessions, group.key, T.ninguna),
+        )
+      ) : (
+        <View style={{ gap: 4, marginTop: 12 }}>
+          {grupos.actuales.length === 0 ? <Text style={st.vacio}>{T.ninguna}</Text> : grupos.actuales.map(fila)}
+        </View>
+      )}
       {seccion(T.archivadas, grupos.archivadas, "archivadas", T.ninguna)}
       {caidos.length > 0 ? (
         <Text style={[st.vacio, { marginTop: 12 }]}>{T.sinConexion}: {caidos.map((h) => h.label).join(", ")}</Text>
