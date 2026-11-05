@@ -7,6 +7,9 @@ export type Idioma = "en" | "es";
 
 const en = {
   titulo: "Sessions",
+  sincronizandoPaneles: "Adding Sessions to all workspaces…",
+  errorSincronizacion: "Some panels could not be added. Reopen Sessions to retry.",
+  panelesSincronizados: (n: number) => `Sessions is available in all ${n} workspaces` ,
   abrirPanel: "Open sessions panel",
   esteWorkspace: "This workspace",
   todos: "All",
@@ -44,6 +47,9 @@ export type Textos = typeof en;
 
 const es: Textos = {
   titulo: "Sesiones",
+  sincronizandoPaneles: "Añadiendo Sesiones a todos los workspaces…",
+  errorSincronizacion: "No se pudieron añadir algunos paneles. Abre Sesiones de nuevo para reintentar.",
+  panelesSincronizados: (n: number) => `Sesiones está disponible en los ${n} workspaces`,
   abrirPanel: "Abrir panel de sesiones",
   esteWorkspace: "Este workspace",
   todos: "Todos",

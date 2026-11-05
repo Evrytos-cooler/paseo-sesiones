@@ -4,6 +4,8 @@ import { Pressable, ScrollView, Text, View } from "react-native";
 import { desarchivar } from "../shared/desarchivar";
 import { T } from "./textos";
 import { groupWorkspaceSessions } from "./workspace-groups";
+import { synchronizeDefaultPanels } from "./default-panels";
+import type { PanelSyncResult } from "./panel-sync";
 
 // Sesiones agrupadas por workspace; el estado permanece en cada fila.
 
@@ -256,6 +258,17 @@ function useAhora(): number {
 }
 
 export function SesionesPanel({ theme, layout, navigation, host, workspaceId }: PluginWorkspacePanelProps) {
+  const [panelSync, setPanelSync] = useState<PanelSyncResult | "error" | null>(null);
+  useEffect(() => {
+    let mounted = true;
+    void synchronizeDefaultPanels(workspaceId, () => mounted)
+      .then(result => { if (mounted && !result.cancelled) setPanelSync(result); })
+      .catch(error => {
+        console.error("[sesiones] default panel synchronization failed", error);
+        if (mounted) setPanelSync("error");
+      });
+    return () => { mounted = false; };
+  }, [workspaceId]);
   const hostsApp = useHosts();
   // Sin lista de hosts (cliente antiguo), al menos el del panel.
   const hosts = hostsApp.length > 0 ? hostsApp : [{ serverId: host.id, label: host.label, status: "online" as const }];
@@ -481,6 +494,11 @@ export function SesionesPanel({ theme, layout, navigation, host, workspaceId }: 
           );
         })}
       </View>
+      <Text style={[st.vacio, { marginTop: 8 }]} accessibilityLiveRegion="polite">
+        {panelSync === null ? T.sincronizandoPaneles
+          : panelSync === "error" || panelSync.failed.length > 0 ? T.errorSincronizacion
+          : T.panelesSincronizados(panelSync.synced)}
+      </Text>
       {alcance === "todos" ? (
         grupos.workspaces.length === 0 ? (
           <Text style={st.vacio}>{T.ninguna}</Text>

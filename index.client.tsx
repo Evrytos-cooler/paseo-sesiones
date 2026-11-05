@@ -1,6 +1,7 @@
 import type { PluginClientContext } from "@getpaseo/plugin/client";
 import { SesionesPanel } from "./client/sesiones";
 import { T } from "./client/textos";
+import { configureDefaultPanels } from "./client/default-panels";
 
 export default function contribute(client: PluginClientContext) {
   client.addWorkspacePanel({
@@ -20,5 +21,5 @@ export default function contribute(client: PluginClientContext) {
       openPanel("sesiones", { location: "explorer" });
     },
   });
-  return () => {};
+  return configureDefaultPanels(client);
 }
