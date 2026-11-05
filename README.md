@@ -67,7 +67,7 @@ At the top there is a switch:
 - **All** shows those of every workspace on every host connected to the app, with the host (if there
   is more than one) and the project of each agent.
 
-In this local version, All is selected by default. Active sessions are grouped by workspace and each group starts expanded. Groups and sessions are ordered by recent activity. Workspaces with identical names stay separate by workspace ID and host. Each row keeps its status badge. Recently archived sessions stay in a separate collapsed section. This workspace shows a flat list for the panel's own workspace.
+In this local version, All is selected by default. Active sessions are grouped by their top-level project directory and each group starts expanded. Groups and sessions are ordered by recent activity. Directories with identical names stay separate by project ID and host. Task workspace names never become group headings. Each row keeps its status badge. Recently archived sessions stay in a separate collapsed section. This workspace shows a flat list for the panel's own workspace.
 
 Clicking a row opens that agent's tab and highlights the row. If the agent was archived, the plugin
 unarchives it first, which reloads its conversation without sending it any message, and then opens

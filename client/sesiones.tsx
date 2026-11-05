@@ -13,6 +13,8 @@ interface Sesion {
   serverId: string;
   host: string;
   workspaceId: string | null;
+  projectKey: string | null;
+  projectName: string | null;
   lugar: string | null;
   title: string | null;
   status: string;
@@ -40,7 +42,7 @@ type Snapshot = {
   internal?: boolean;
 };
 
-type Lugar = { projectName: string; workspaceName?: string | null } | null | undefined;
+type Lugar = { projectKey?: string; projectName: string; workspaceName?: string | null } | null | undefined;
 
 // "mi-app / main"; si el workspace se llama como el proyecto, solo el proyecto.
 function lugarDe(p: Lugar): string | null {
@@ -55,14 +57,19 @@ type Estado = "trabajando" | "permiso" | "error" | "listo" | "reposo" | "archiva
 
 const MAX_ARCHIVADAS = 40;
 
-function aSesion(agent: Snapshot, serverId: string, host: string, lugar: string | null): Sesion {
+function aSesion(agent: Snapshot, serverId: string, host: string, project: Lugar, previous?: Sesion): Sesion {
+  // An update may omit placement. Reuse it only while the agent stays in the same container.
+  const placement = project === undefined && previous?.workspaceId === (agent.workspaceId ?? null) && previous?.cwd === agent.cwd
+    ? previous : undefined;
   return {
     clave: `${serverId}:${agent.id}`,
     id: agent.id,
     serverId,
     host,
     workspaceId: agent.workspaceId ?? null,
-    lugar,
+    projectKey: project?.projectKey ?? placement?.projectKey ?? null,
+    projectName: project?.projectName ?? placement?.projectName ?? null,
+    lugar: lugarDe(project) ?? placement?.lugar ?? null,
     title: agent.title,
     status: agent.status,
     cwd: agent.cwd,
@@ -132,7 +139,7 @@ function useSesionesDeHost(serverId: string, host: string, activo: boolean): Map
     const cargar = (entries: readonly { agent: Snapshot; project?: Lugar }[]) => {
       const m = new Map<string, Sesion>();
       for (const { agent, project } of entries)
-        if (!agent.internal) m.set(agent.id, aSesion(agent, serverId, host, lugarDe(project)));
+        if (!agent.internal) m.set(agent.id, aSesion(agent, serverId, host, project));
       setSesiones(m);
     };
     getPaseoClient(serverId)
@@ -157,7 +164,7 @@ function useSesionesDeHost(serverId: string, host: string, activo: boolean): Map
               if (u.kind === "upsert") {
                 if (u.agent.internal) m.delete(u.agent.id);
                 // Un upsert puede venir sin proyecto: se conserva el que ya teníamos.
-                else m.set(u.agent.id, aSesion(u.agent, serverId, host, lugarDe(u.project) ?? prev.get(u.agent.id)?.lugar ?? null));
+                else m.set(u.agent.id, aSesion(u.agent, serverId, host, u.project, prev.get(u.agent.id)));
               } else {
                 m.delete(u.agentId);
               }
