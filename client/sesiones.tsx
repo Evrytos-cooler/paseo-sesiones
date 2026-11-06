@@ -1,11 +1,13 @@
-import { getPaseoClient, type PluginWorkspacePanelProps, useHosts, useRpc } from "@getpaseo/plugin/client";
-import { useCallback, useEffect, useMemo, useState } from "react";
-import { Pressable, ScrollView, Text, View } from "react-native";
+import { getPaseoClient, type PluginWorkspacePanelProps, useHosts, useRpc, useSettings } from "@getpaseo/plugin/client";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Pressable, ScrollView, Text, TextInput, View } from "react-native";
 import { desarchivar } from "../shared/desarchivar";
 import { T } from "./textos";
 import { groupWorkspaceSessions } from "./workspace-groups";
 import { synchronizeDefaultPanels } from "./default-panels";
 import type { PanelSyncResult } from "./panel-sync";
+import { countAttention, filterSessions, sectionIsCollapsed, sortSessions } from "./session-list";
+import { sessionPreferences, setCollapsed, setPinned, type SessionPreferences } from "../shared/session-preferences";
 
 // Sesiones agrupadas por workspace; el estado permanece en cada fila.
 
@@ -189,6 +191,7 @@ function useSesionesDeHost(serverId: string, host: string, activo: boolean): Map
 }
 
 const VACIO = new Map<string, Sesion>();
+const EMPTY_PREFERENCES: SessionPreferences = { pinned: [], collapsed: { archivadas: true } };
 
 // Nombre legible de cada modelo tal como lo da su proveedor en ese host. Sin él se muestra el id.
 function useNombresDeModelo(serverId: string, activo: boolean): Map<string, string> {
@@ -284,9 +287,19 @@ export function SesionesPanel({ theme, layout, navigation, host, workspaceId }: 
   const varios = useMemo(() => new Set([...sesiones.values()].map((s) => s.serverId)).size > 1, [sesiones]);
   const caidos = hosts.filter((h) => h.status !== "online");
   const ahora = useAhora();
-  // Secciones plegadas; las archivadas empiezan plegadas.
-  const [plegadas, setPlegadas] = useState<Record<string, boolean>>({ archivadas: true });
-  const alternar = (clave: string) => setPlegadas((p) => ({ ...p, [clave]: !p[clave] }));
+  const preferences = useSettings(sessionPreferences);
+  const saving = useRef(false);
+  const [query, setQuery] = useState("");
+  const values = preferences.status === "ready" ? preferences.values : EMPTY_PREFERENCES;
+  const preferencesDisabled = preferences.status !== "ready" || preferences.saving;
+  const savePreferences = async (next: SessionPreferences) => {
+    if (preferences.status !== "ready" || preferences.saving || saving.current) return;
+    saving.current = true;
+    try { await preferences.save(next, preferences.revision); }
+    finally { saving.current = false; }
+  };
+  const alternar = (key: string) => void savePreferences(setCollapsed(values, key, !values.collapsed[key]));
+  const pin = (key: string) => void savePreferences(setPinned(values, key, !values.pinned.includes(key)));
   // El SDK no dice qué pestaña está enfocada: se marca la última abierta desde aquí.
   const [abierta, setAbierta] = useState<string | null>(null);
   const [alcance, setAlcance] = useState<"workspace" | "todos">("todos");
@@ -316,16 +329,17 @@ export function SesionesPanel({ theme, layout, navigation, host, workspaceId }: 
   };
 
   const grupos = useMemo(() => {
-    const todas = [...sesiones.values()]
-      .filter((s) => alcance === "todos" || (s.serverId === host.id && s.workspaceId === workspaceId))
-      .sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt));
-    const actuales = todas.filter((s) => !s.archivedAt);
+    const scope = [...sesiones.values()]
+      .filter(s => alcance === "todos" || (s.serverId === host.id && s.workspaceId === workspaceId));
+    const visible = filterSessions(scope, query);
+    const actuales = sortSessions(visible.filter(s => !s.archivedAt), values.pinned);
     return {
       actuales,
-      workspaces: groupWorkspaceSessions(actuales),
-      archivadas: todas.filter((s) => s.archivedAt).slice(0, MAX_ARCHIVADAS),
+      attention: countAttention(scope),
+      workspaces: groupWorkspaceSessions(actuales).map(group => ({ ...group, sessions: sortSessions(group.sessions, values.pinned) })),
+      archivadas: sortSessions(visible.filter(s => s.archivedAt), values.pinned).slice(0, MAX_ARCHIVADAS),
     };
-  }, [sesiones, alcance, workspaceId, host.id]);
+  }, [sesiones, alcance, workspaceId, host.id, query, values.pinned]);
 
   const st = useMemo(
     () => ({
@@ -343,7 +357,13 @@ export function SesionesPanel({ theme, layout, navigation, host, workspaceId }: 
       opcionActiva: { backgroundColor: theme.colors.surface2 },
       opcionTexto: { color: theme.colors.foregroundMuted, fontSize: 12, fontWeight: "600" as const },
       opcionTextoActiva: { color: theme.colors.foreground },
+      search: { flex: 1, minWidth: 0, minHeight: 44, color: theme.colors.foreground, paddingHorizontal: 10, fontSize: 13 },
+      searchBox: { flexDirection: "row" as const, alignItems: "center" as const, borderWidth: 1, borderColor: theme.colors.border, borderRadius: 8, marginTop: 8 },
+      action: { minWidth: 44, minHeight: 44, alignItems: "center" as const, justifyContent: "center" as const },
+      rowAction: { flex: 1, minWidth: 0, minHeight: 44, flexDirection: "row" as const, alignItems: "center" as const, gap: 8, borderRadius: 5 },
+      attention: { color: theme.colors.statusDanger, backgroundColor: tinte(theme.colors.statusDanger, "20") },
       cabecera: {
+        minHeight: 44,
         flexDirection: "row" as const,
         alignItems: "center" as const,
         gap: 6,
@@ -371,7 +391,7 @@ export function SesionesPanel({ theme, layout, navigation, host, workspaceId }: 
         flexDirection: "row" as const,
         alignItems: "center" as const,
         gap: 8,
-        paddingVertical: 7,
+        paddingVertical: 2,
         paddingLeft: 9,
         paddingRight: 8,
         borderRadius: 6,
@@ -405,58 +425,60 @@ export function SesionesPanel({ theme, layout, navigation, host, workspaceId }: 
     const cuando = hace(s.archivedAt ?? s.updatedAt, ahora);
     const enCurso = recuperando === s.clave;
     const fallo = fallos[s.clave];
+    const pinned = values.pinned.includes(s.clave);
     return (
-      <Pressable
-        key={s.clave}
-        accessibilityRole="button"
-        accessibilityLabel={T.abrirSesion(nombre, T.estado[e])}
-        disabled={!navigation}
-        onPress={() => void abrir(s)}
-        style={({ pressed }) => [
-          st.fila,
-          {
-            borderLeftColor: c,
-            backgroundColor: pressed
-              ? theme.colors.surface2
-              : marcada
-                ? theme.colors.surface1
-                : tinte(c, archivada ? "00" : "14"),
-            opacity: archivada && !enCurso ? 0.6 : 1,
-          },
-          marcada ? { borderWidth: 1, borderLeftWidth: 3, borderColor: theme.colors.accent, borderLeftColor: c } : null,
-        ]}
-      >
-        <View style={st.textos}>
-          <Text style={st.titulo} numberOfLines={1}>
-            {nombre}
-          </Text>
-          <Text style={[st.detalle, motivo(s, e) ? { color: c, fontWeight: "600" } : null]} numberOfLines={1}>
-            {detalle ? `${detalle} · ${cuando}` : cuando}
-          </Text>
-          {fallo ? (
-            <Text style={[st.detalle, { color: theme.colors.statusDanger }]} numberOfLines={2}>
-              {T.noRecuperada}: {fallo}
+      <View key={s.clave} style={[
+        st.fila,
+        { borderLeftColor: c, backgroundColor: marcada ? theme.colors.surface1 : tinte(c, archivada ? "00" : "14"), opacity: archivada && !enCurso ? 0.6 : 1 },
+        marcada ? { borderWidth: 1, borderLeftWidth: 3, borderColor: theme.colors.accent, borderLeftColor: c } : null,
+      ]}>
+        <Pressable
+          accessibilityRole="button"
+          accessibilityLabel={T.abrirSesion(nombre, T.estado[e])}
+          disabled={!navigation}
+          onPress={() => void abrir(s)}
+          style={({ pressed }) => [st.rowAction, pressed ? { backgroundColor: theme.colors.surface2 } : null]}
+        >
+          <View style={st.textos}>
+            <Text style={st.titulo} numberOfLines={1}>{nombre}</Text>
+            <Text style={[st.detalle, motivo(s, e) ? { color: c, fontWeight: "600" } : null]} numberOfLines={1}>
+              {detalle ? `${detalle} · ${cuando}` : cuando}
             </Text>
-          ) : null}
-        </View>
-        <Text style={[st.pildora, { color: c, backgroundColor: tinte(c, "26") }]}>{enCurso ? T.recuperando : T.estado[e]}</Text>
-      </Pressable>
+            {fallo ? <Text style={[st.detalle, { color: theme.colors.statusDanger }]} numberOfLines={2}>{T.noRecuperada}: {fallo}</Text> : null}
+          </View>
+          <Text style={[st.pildora, { color: c, backgroundColor: tinte(c, "26") }]}>{enCurso ? T.recuperando : T.estado[e]}</Text>
+        </Pressable>
+        <Pressable
+          accessibilityRole="button"
+          accessibilityLabel={pinned ? T.unpin(nombre) : T.pin(nombre)}
+          accessibilityState={{ selected: pinned, disabled: preferencesDisabled }}
+          disabled={preferencesDisabled}
+          onPress={() => pin(s.clave)}
+          style={({ pressed }) => [st.action, { opacity: preferencesDisabled ? 0.4 : pressed ? 0.6 : 1 }]}
+        >
+          <Text style={{ color: pinned ? theme.colors.accent : theme.colors.foregroundMuted, fontSize: 20 }}>{pinned ? "★" : "☆"}</Text>
+        </Pressable>
+      </View>
     );
   };
 
   const seccion = (titulo: string, lista: Sesion[], clave: string, vacio: string) => {
-    const plegada = plegadas[clave] ?? false;
+    const plegada = sectionIsCollapsed(values.collapsed, clave, query);
+    const pending = countAttention(lista);
+    const disabled = preferencesDisabled || Boolean(query.trim());
     return (
       <View key={clave}>
         <Pressable
           accessibilityRole="button"
-          accessibilityState={{ expanded: !plegada }}
+          accessibilityState={{ expanded: !plegada, disabled }}
+          disabled={disabled}
           accessibilityLabel={plegada ? T.desplegar(titulo) : T.plegar(titulo)}
           onPress={() => alternar(clave)}
           style={({ pressed }) => [st.cabecera, pressed ? { opacity: 0.6 } : null]}
         >
           <Text style={[st.cabeceraTexto, { width: 10 }]}>{plegada ? "▸" : "▾"}</Text>
           <Text style={[st.cabeceraTexto, { flex: 1, minWidth: 0 }]} numberOfLines={1}>{titulo}</Text>
+          {pending > 0 ? <Text style={[st.contador, st.attention]} accessibilityLabel={T.pendingCount(pending)}>{T.pendingCount(pending)}</Text> : null}
           <Text style={st.contador}>{lista.length}</Text>
         </Pressable>
         {plegada ? null : lista.length === 0 ? (
@@ -469,7 +491,7 @@ export function SesionesPanel({ theme, layout, navigation, host, workspaceId }: 
   };
 
   return (
-    <ScrollView style={st.root} contentContainerStyle={st.content}>
+    <ScrollView style={st.root} contentContainerStyle={st.content} keyboardShouldPersistTaps="handled">
       {hosts.map((h) => (
         <Fuente key={h.serverId} serverId={h.serverId} host={h.label} activo={h.status === "online"} onCambio={onCambio} />
       ))}
@@ -494,6 +516,33 @@ export function SesionesPanel({ theme, layout, navigation, host, workspaceId }: 
           );
         })}
       </View>
+      <View style={st.searchBox}>
+        <TextInput
+          style={st.search}
+          value={query}
+          onChangeText={setQuery}
+          placeholder={T.search}
+          accessibilityLabel={T.search}
+          placeholderTextColor={theme.colors.foregroundMuted}
+          autoCapitalize="none"
+          autoCorrect={false}
+          returnKeyType="search"
+        />
+        {query ? <Pressable accessibilityRole="button" accessibilityLabel={T.clearSearch} onPress={() => setQuery("")} style={st.action}>
+          <Text style={{ color: theme.colors.foregroundMuted, fontSize: 20 }}>×</Text>
+        </Pressable> : null}
+      </View>
+      <View style={[st.cabecera, { marginTop: 8 }]}>
+        <Text style={[st.cabeceraTexto, { flex: 1 }]}>{T.activas}</Text>
+        <Text style={[st.contador, grupos.attention > 0 ? st.attention : null]} accessibilityLabel={T.pendingCount(grupos.attention)}>{grupos.attention}</Text>
+      </View>
+      {preferences.status === "loading" ? <Text style={st.vacio}>{T.loadingPreferences}</Text> : null}
+      {preferences.status === "error" || preferences.status === "invalid" || preferences.saveError ? <View>
+        <Text style={[st.vacio, { color: theme.colors.statusDanger }]}>{T.preferencesError}</Text>
+        <Pressable accessibilityRole="button" onPress={() => void preferences.reload()} style={{ minHeight: 44, justifyContent: "center", paddingHorizontal: 6 }}>
+          <Text style={{ color: theme.colors.accent }}>{T.retryPreferences}</Text>
+        </Pressable>
+      </View> : null}
       <Text style={[st.vacio, { marginTop: 8 }]} accessibilityLiveRegion="polite">
         {panelSync === null ? T.sincronizandoPaneles
           : panelSync === "error" || panelSync.failed.length > 0 ? T.errorSincronizacion
@@ -501,13 +550,13 @@ export function SesionesPanel({ theme, layout, navigation, host, workspaceId }: 
       </Text>
       {alcance === "todos" ? (
         grupos.workspaces.length === 0 ? (
-          <Text style={st.vacio}>{T.ninguna}</Text>
+          <Text style={st.vacio}>{query.trim() ? T.noMatches : T.ninguna}</Text>
         ) : grupos.workspaces.map((group) =>
           seccion(varios ? `${group.host} · ${group.title}` : group.title, group.sessions, group.key, T.ninguna),
         )
       ) : (
         <View style={{ gap: 4, marginTop: 12 }}>
-          {grupos.actuales.length === 0 ? <Text style={st.vacio}>{T.ninguna}</Text> : grupos.actuales.map(fila)}
+          {grupos.actuales.length === 0 ? <Text style={st.vacio}>{query.trim() ? T.noMatches : T.ninguna}</Text> : grupos.actuales.map(fila)}
         </View>
       )}
       {seccion(T.archivadas, grupos.archivadas, "archivadas", T.ninguna)}

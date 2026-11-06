@@ -7,6 +7,15 @@ export type Idioma = "en" | "es";
 
 const en = {
   titulo: "Sessions",
+  search: "Search sessions, directories or models",
+  clearSearch: "Clear search",
+  noMatches: "No matching sessions",
+  pin: (name: string) => `Pin ${name}`,
+  unpin: (name: string) => `Unpin ${name}`,
+  pendingCount: (n: number) => `${n} pending`,
+  loadingPreferences: "Loading saved pins and collapsed groups...",
+  preferencesError: "Preferences could not be loaded or saved. Reload and try again.",
+  retryPreferences: "Reload preferences",
   sincronizandoPaneles: "Adding Sessions to all workspaces…",
   errorSincronizacion: "Some panels could not be added. Reopen Sessions to retry.",
   panelesSincronizados: (n: number) => `Sessions is available in all ${n} workspaces` ,
@@ -47,6 +56,15 @@ export type Textos = typeof en;
 
 const es: Textos = {
   titulo: "Sesiones",
+  search: "Buscar sesiones, directorios o modelos",
+  clearSearch: "Borrar búsqueda",
+  noMatches: "No hay sesiones coincidentes",
+  pin: (name: string) => `Fijar ${name}`,
+  unpin: (name: string) => `Desfijar ${name}`,
+  pendingCount: (n: number) => `${n} pendientes`,
+  loadingPreferences: "Cargando sesiones fijadas y grupos plegados...",
+  preferencesError: "No se pudieron cargar o guardar las preferencias. Recarga y reintenta.",
+  retryPreferences: "Recargar preferencias",
   sincronizandoPaneles: "Añadiendo Sesiones a todos los workspaces…",
   errorSincronizacion: "No se pudieron añadir algunos paneles. Abre Sesiones de nuevo para reintentar.",
   panelesSincronizados: (n: number) => `Sesiones está disponible en los ${n} workspaces`,
