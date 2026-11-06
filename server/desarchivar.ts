@@ -5,6 +5,7 @@ import { delimiter, dirname, join, sep } from "node:path";
 import { pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 import type { RpcInput } from "@getpaseo/plugin";
+import { deleteSession, deleteOwnedSession } from "../shared/session-actions";
 import type { desarchivar } from "../shared/desarchivar";
 
 const ejecutar = promisify(execFile);
@@ -63,7 +64,7 @@ const MODULO_CONEXION = CLI ? pathToFileURL(join(CLI, "dist", "utils", "client.j
 const PASEO = ejecutableCli(CLI);
 const HOME_PASEO = process.env.PASEO_HOME || join(homedir(), ".paseo");
 
-type Daemon = { refreshAgent(agentId: string): Promise<unknown>; close(): Promise<void> };
+type Daemon = { refreshAgent(agentId: string): Promise<unknown>; deleteAgent(agentId: string): Promise<void>; getLastServerInfoMessage(): { serverId: string } | null; close(): Promise<void> };
 type ModuloConexion = { connectToDaemon(opciones: { target: { kind: "instance"; home: string } }): Promise<Daemon> };
 
 let conexion: Promise<Daemon> | null = null;
@@ -129,5 +130,17 @@ export async function desarchivarAgente({ agentId }: RpcInput<typeof desarchivar
       e.code === "ENOENT" ? "Paseo CLI not found" : (e.stderr || e.message || String(error)).trim().split("\n").slice(-1)[0];
     console.error(`[sesiones] could not unarchive ${agentId}: ${motivo}`);
     return { ok: false, error: motivo };
+  }
+}
+
+// A delete is never automatically retried after an uncertain response.
+export async function eliminarAgente(input: RpcInput<typeof deleteSession>) {
+  try {
+    const daemon = await conPlazo(conectar(), 20_000);
+    await deleteOwnedSession(input, daemon.getLastServerInfoMessage()?.serverId,
+      id => conPlazo(daemon.deleteAgent(id), 30_000));
+    return { ok: true };
+  } catch (error) {
+    return { ok: false, error: error instanceof Error ? error.message : String(error) };
   }
 }

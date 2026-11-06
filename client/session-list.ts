@@ -24,10 +24,9 @@ export function filterSessions<T extends ListSession>(sessions: readonly T[], qu
   });
 }
 
-export function sortSessions<T extends Pick<ListSession, "clave" | "updatedAt">>(sessions: readonly T[], pinned: readonly string[]): T[] {
-  const pins = new Set(pinned);
+export function sortSessions<T extends Pick<ListSession, "clave" | "updatedAt">>(sessions: readonly T[]): T[] {
   const activity = (value: string) => Date.parse(value) || 0;
-  return [...sessions].sort((a, b) => Number(pins.has(b.clave)) - Number(pins.has(a.clave)) || activity(b.updatedAt) - activity(a.updatedAt));
+  return [...sessions].sort((a, b) => activity(b.updatedAt) - activity(a.updatedAt));
 }
 
 export function needsAttention(session: ListSession): boolean {

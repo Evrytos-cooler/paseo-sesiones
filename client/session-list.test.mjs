@@ -16,11 +16,10 @@ test("search handles Chinese and absent optional metadata, without mutating inpu
   assert.equal(rows.length, 2);
 });
 
-test("pins within the provided list, uses composite host keys and preserves activity order", () => {
-  const rows = [row({ clave: "other:a", updatedAt: "2026-11-06T10:00:00Z" }), row(), row({ clave: "host:b", updatedAt: "invalid" })];
-  assert.deepEqual(sortSessions(rows, ["host:a"]).map(s => s.clave), ["host:a", "other:a", "host:b"]);
-  assert.equal(rows[0].clave, "other:a");
-  assert.deepEqual(sortSessions(rows, []).map(s => s.clave), ["other:a", "host:a", "host:b"]);
+test("sessions follow recent activity without mutating input or treating invalid dates as recent", () => {
+  const rows = [row(), row({ clave: "other:a", updatedAt: "2026-11-06T10:00:00Z" }), row({ clave: "host:b", updatedAt: "invalid" })];
+  assert.deepEqual(sortSessions(rows).map(s => s.clave), ["other:a", "host:a", "host:b"]);
+  assert.equal(rows[0].clave, "host:a");
 });
 
 test("attention counts sessions once, covers permission, failure and unread completion, excludes archives", () => {

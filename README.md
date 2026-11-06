@@ -81,9 +81,9 @@ English or Spanish. If neither is among them, it shows in English.
 
 ## What it does and doesn't do
 
-It only reads the list of agents and the model names from the connected hosts. The only thing it
-changes is the archive state of an archived agent when you click it, so that it can be opened. It
-never sends messages to any agent or touches its configuration.
+The panel reads session and model information from connected hosts, and saves collapsed-group preferences on its host. On mobile, swipe left for Archive and Delete; on desktop, right-click a session for the same menu. Delete requires confirmation and permanently removes the session. Archived sessions offer Delete only. Deletion is restricted to the host owning the plugin panel; archive targets the session's own host.
+
+New session lets you choose an available agent and model, then opens an empty session in the selected project directory or current workspace. It does not send an initial prompt. Opening an archived session restores it first. Favorites are no longer shown or used for sorting.
 
 ## Limitations
 

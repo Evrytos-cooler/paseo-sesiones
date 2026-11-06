@@ -1,5 +1,6 @@
 import { getPaseoClient, type PluginWorkspacePanelProps, useHosts, useRpc, useSettings } from "@getpaseo/plugin/client";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Modal } from "@getpaseo/plugin/client/react-native";
 import { Pressable, ScrollView, Text, TextInput, View } from "react-native";
 import { desarchivar } from "../shared/desarchivar";
 import { T } from "./textos";
@@ -7,7 +8,11 @@ import { groupWorkspaceSessions } from "./workspace-groups";
 import { synchronizeDefaultPanels } from "./default-panels";
 import type { PanelSyncResult } from "./panel-sync";
 import { countAttention, filterSessions, sectionIsCollapsed, sortSessions } from "./session-list";
-import { sessionPreferences, setCollapsed, setPinned, type SessionPreferences } from "../shared/session-preferences";
+import { SwipeableSession } from "./swipeable-session";
+import { NewSessionButton } from "./new-session";
+import { resolveProjectTarget } from "./session-actions";
+import { deleteSession } from "../shared/session-actions";
+import { sessionPreferences, setCollapsed, type SessionPreferences } from "../shared/session-preferences";
 
 // Sesiones agrupadas por workspace; el estado permanece en cada fila.
 
@@ -299,7 +304,12 @@ export function SesionesPanel({ theme, layout, navigation, host, workspaceId }: 
     finally { saving.current = false; }
   };
   const alternar = (key: string) => void savePreferences(setCollapsed(values, key, !values.collapsed[key]));
-  const pin = (key: string) => void savePreferences(setPinned(values, key, !values.pinned.includes(key)));
+  const mobile = layout.platform !== "web";
+  const [revealed, setRevealed] = useState<string | null>(null);
+  const [busy, setBusy] = useState<Record<string, "archive" | "delete">>({});
+  const actionLocks = useRef(new Set<string>());
+  const [pendingDelete, setPendingDelete] = useState<Sesion | null>(null);
+  const deleteRpc = useRpc(deleteSession);
   // El SDK no dice qué pestaña está enfocada: se marca la última abierta desde aquí.
   const [abierta, setAbierta] = useState<string | null>(null);
   const [alcance, setAlcance] = useState<"workspace" | "todos">("todos");
@@ -309,6 +319,8 @@ export function SesionesPanel({ theme, layout, navigation, host, workspaceId }: 
   const [recuperando, setRecuperando] = useState<string | null>(null);
   const [fallos, setFallos] = useState<Record<string, string>>({});
   const abrir = async (s: Sesion) => {
+    if (revealed) { setRevealed(null); return; }
+    if (actionLocks.current.has(s.clave)) return;
     setAbierta(s.clave);
     if (!s.archivedAt) {
       navigation?.openAgent({ agentId: s.id, serverId: s.serverId });
@@ -318,6 +330,7 @@ export function SesionesPanel({ theme, layout, navigation, host, workspaceId }: 
     setRecuperando(s.clave);
     setFallos(({ [s.clave]: _, ...resto }) => resto);
     try {
+      if (s.serverId !== host.id) throw new Error(T.deleteOnHost);
       const r = await desarchivarRpc({ agentId: s.id });
       if (r.ok) navigation?.openAgent({ agentId: s.id, serverId: s.serverId });
       else setFallos((f) => ({ ...f, [s.clave]: r.error ?? T.noRecuperada }));
@@ -328,18 +341,40 @@ export function SesionesPanel({ theme, layout, navigation, host, workspaceId }: 
     }
   };
 
+  const operate = async (s: Sesion, action: "archive" | "delete") => {
+    if (actionLocks.current.has(s.clave) || recuperando === s.clave) return;
+    actionLocks.current.add(s.clave);
+    setBusy(prev => ({ ...prev, [s.clave]: action }));
+    setFallos(({ [s.clave]: _, ...rest }) => rest);
+    try {
+      if (action === "archive") await getPaseoClient(s.serverId).agents.ref(s.id).archive();
+      else {
+        if (s.serverId !== host.id) throw new Error(T.deleteOnHost);
+        const result = await deleteRpc({ agentId: s.id, serverId: s.serverId });
+        if (!result.ok) throw new Error(result.error || T.actionFailed);
+        setPendingDelete(null);
+      }
+      setRevealed(null);
+    } catch (e) {
+      setFallos(prev => ({ ...prev, [s.clave]: e instanceof Error ? e.message : String(e) }));
+    } finally {
+      actionLocks.current.delete(s.clave);
+      setBusy(({ [s.clave]: _, ...rest }) => rest);
+    }
+  };
+
   const grupos = useMemo(() => {
     const scope = [...sesiones.values()]
       .filter(s => alcance === "todos" || (s.serverId === host.id && s.workspaceId === workspaceId));
     const visible = filterSessions(scope, query);
-    const actuales = sortSessions(visible.filter(s => !s.archivedAt), values.pinned);
+    const actuales = sortSessions(visible.filter(s => !s.archivedAt));
     return {
       actuales,
       attention: countAttention(scope),
-      workspaces: groupWorkspaceSessions(actuales).map(group => ({ ...group, sessions: sortSessions(group.sessions, values.pinned) })),
-      archivadas: sortSessions(visible.filter(s => s.archivedAt), values.pinned).slice(0, MAX_ARCHIVADAS),
+      workspaces: groupWorkspaceSessions(actuales).map(group => ({ ...group, sessions: sortSessions(group.sessions) })),
+      archivadas: sortSessions(visible.filter(s => s.archivedAt)).slice(0, MAX_ARCHIVADAS),
     };
-  }, [sesiones, alcance, workspaceId, host.id, query, values.pinned]);
+  }, [sesiones, alcance, workspaceId, host.id, query]);
 
   const st = useMemo(
     () => ({
@@ -424,10 +459,15 @@ export function SesionesPanel({ theme, layout, navigation, host, workspaceId }: 
     const detalle = [...donde, motivo(s, e) ?? s.model].filter(Boolean).join(" · ");
     const cuando = hace(s.archivedAt ?? s.updatedAt, ahora);
     const enCurso = recuperando === s.clave;
+    const pending = busy[s.clave];
     const fallo = fallos[s.clave];
-    const pinned = values.pinned.includes(s.clave);
     return (
-      <View key={s.clave} style={[
+      <SwipeableSession key={s.clave} theme={theme} mobile={mobile} open={revealed === s.clave}
+        disabled={Boolean(pending) || enCurso} canDelete={s.serverId === host.id} archived={archivada} name={nombre}
+        onOpenChange={open => setRevealed(current => open ? s.clave : current === s.clave ? null : current)}
+        onArchive={() => void operate(s, "archive")}
+        onDelete={() => { setFallos(({ [s.clave]: _, ...rest }) => rest); setPendingDelete(s); }}>
+      <View style={[
         st.fila,
         { borderLeftColor: c, backgroundColor: marcada ? theme.colors.surface1 : tinte(c, archivada ? "00" : "14"), opacity: archivada && !enCurso ? 0.6 : 1 },
         marcada ? { borderWidth: 1, borderLeftWidth: 3, borderColor: theme.colors.accent, borderLeftColor: c } : null,
@@ -435,7 +475,11 @@ export function SesionesPanel({ theme, layout, navigation, host, workspaceId }: 
         <Pressable
           accessibilityRole="button"
           accessibilityLabel={T.abrirSesion(nombre, T.estado[e])}
-          disabled={!navigation}
+          accessibilityHint={mobile ? T.swipeHint : T.desktopHint}
+          accessibilityActions={[{ name: "showActions", label: T.showActions }]}
+          onAccessibilityAction={event => { if (event.nativeEvent.actionName === "showActions") setRevealed(s.clave); }}
+          onLongPress={mobile ? () => setRevealed(s.clave) : undefined}
+          disabled={!navigation || Boolean(pending) || enCurso}
           onPress={() => void abrir(s)}
           style={({ pressed }) => [st.rowAction, pressed ? { backgroundColor: theme.colors.surface2 } : null]}
         >
@@ -444,43 +488,40 @@ export function SesionesPanel({ theme, layout, navigation, host, workspaceId }: 
             <Text style={[st.detalle, motivo(s, e) ? { color: c, fontWeight: "600" } : null]} numberOfLines={1}>
               {detalle ? `${detalle} · ${cuando}` : cuando}
             </Text>
-            {fallo ? <Text style={[st.detalle, { color: theme.colors.statusDanger }]} numberOfLines={2}>{T.noRecuperada}: {fallo}</Text> : null}
+            {fallo ? <Text style={[st.detalle, { color: theme.colors.statusDanger }]} numberOfLines={2}>{T.actionFailed}: {fallo}</Text> : null}
           </View>
-          <Text style={[st.pildora, { color: c, backgroundColor: tinte(c, "26") }]}>{enCurso ? T.recuperando : T.estado[e]}</Text>
-        </Pressable>
-        <Pressable
-          accessibilityRole="button"
-          accessibilityLabel={pinned ? T.unpin(nombre) : T.pin(nombre)}
-          accessibilityState={{ selected: pinned, disabled: preferencesDisabled }}
-          disabled={preferencesDisabled}
-          onPress={() => pin(s.clave)}
-          style={({ pressed }) => [st.action, { opacity: preferencesDisabled ? 0.4 : pressed ? 0.6 : 1 }]}
-        >
-          <Text style={{ color: pinned ? theme.colors.accent : theme.colors.foregroundMuted, fontSize: 20 }}>{pinned ? "★" : "☆"}</Text>
+          <Text style={[st.pildora, { color: c, backgroundColor: tinte(c, "26") }]}>{pending === "archive" ? T.archiving : pending === "delete" ? T.deleting : enCurso ? T.recuperando : T.estado[e]}</Text>
         </Pressable>
       </View>
+      </SwipeableSession>
     );
   };
 
-  const seccion = (titulo: string, lista: Sesion[], clave: string, vacio: string) => {
+  const seccion = (titulo: string, lista: Sesion[], clave: string, vacio: string, creation?: Sesion) => {
     const plegada = sectionIsCollapsed(values.collapsed, clave, query);
     const pending = countAttention(lista);
     const disabled = preferencesDisabled || Boolean(query.trim());
     return (
       <View key={clave}>
+        <View style={{ flexDirection: "row", alignItems: "center" }}>
         <Pressable
           accessibilityRole="button"
           accessibilityState={{ expanded: !plegada, disabled }}
           disabled={disabled}
           accessibilityLabel={plegada ? T.desplegar(titulo) : T.plegar(titulo)}
           onPress={() => alternar(clave)}
-          style={({ pressed }) => [st.cabecera, pressed ? { opacity: 0.6 } : null]}
+          style={({ pressed }) => [st.cabecera, { flex: 1, minWidth: 0 }, pressed ? { opacity: 0.6 } : null]}
         >
           <Text style={[st.cabeceraTexto, { width: 10 }]}>{plegada ? "▸" : "▾"}</Text>
           <Text style={[st.cabeceraTexto, { flex: 1, minWidth: 0 }]} numberOfLines={1}>{titulo}</Text>
           {pending > 0 ? <Text style={[st.contador, st.attention]} accessibilityLabel={T.pendingCount(pending)}>{T.pendingCount(pending)}</Text> : null}
           <Text style={st.contador}>{lista.length}</Text>
         </Pressable>
+        {creation ? <NewSessionButton theme={theme} navigation={navigation} name={titulo} resolveTarget={async () => {
+          const result = await getPaseoClient(creation.serverId).projects.list();
+          return resolveProjectTarget(result.projects, creation);
+        }} /> : null}
+        </View>
         {plegada ? null : lista.length === 0 ? (
           <Text style={st.vacio}>{vacio}</Text>
         ) : (
@@ -491,7 +532,15 @@ export function SesionesPanel({ theme, layout, navigation, host, workspaceId }: 
   };
 
   return (
-    <ScrollView style={st.root} contentContainerStyle={st.content} keyboardShouldPersistTaps="handled">
+    <>
+    <ScrollView style={st.root} contentContainerStyle={st.content} keyboardShouldPersistTaps="handled" onScrollBeginDrag={() => setRevealed(null)}>
+      <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "flex-end" }}>
+        <NewSessionButton theme={theme} navigation={navigation} name={T.esteWorkspace} resolveTarget={async () => {
+          const workspace = await getPaseoClient(host.id).workspaces.ref(workspaceId).refresh();
+          if (!workspace?.workspaceDirectory) throw new Error("Workspace directory is unavailable.");
+          return { serverId: host.id, workspaceId, cwd: workspace.workspaceDirectory };
+        }} />
+      </View>
       {hosts.map((h) => (
         <Fuente key={h.serverId} serverId={h.serverId} host={h.label} activo={h.status === "online"} onCambio={onCambio} />
       ))}
@@ -552,7 +601,7 @@ export function SesionesPanel({ theme, layout, navigation, host, workspaceId }: 
         grupos.workspaces.length === 0 ? (
           <Text style={st.vacio}>{query.trim() ? T.noMatches : T.ninguna}</Text>
         ) : grupos.workspaces.map((group) =>
-          seccion(varios ? `${group.host} · ${group.title}` : group.title, group.sessions, group.key, T.ninguna),
+          seccion(varios ? `${group.host} · ${group.title}` : group.title, group.sessions, group.key, T.ninguna, group.sessions[0]),
         )
       ) : (
         <View style={{ gap: 4, marginTop: 12 }}>
@@ -564,5 +613,21 @@ export function SesionesPanel({ theme, layout, navigation, host, workspaceId }: 
         <Text style={[st.vacio, { marginTop: 12 }]}>{T.sinConexion}: {caidos.map((h) => h.label).join(", ")}</Text>
       ) : null}
     </ScrollView>
+    <Modal title={T.confirmDelete} open={pendingDelete !== null} onOpenChange={open => { if (!open && (!pendingDelete || !busy[pendingDelete.clave])) setPendingDelete(null); }}>
+      <Modal.Content>
+        <Text style={{ color: theme.colors.foreground, fontSize: 15 }} numberOfLines={3}>{pendingDelete?.title || pendingDelete?.id}</Text>
+        <Text style={{ color: theme.colors.foregroundMuted }}>{T.deleteWarning}</Text>
+        {pendingDelete && fallos[pendingDelete.clave] ? <Text accessibilityRole="alert" style={{ color: theme.colors.statusDanger }}>{fallos[pendingDelete.clave]}</Text> : null}
+        <View style={{ flexDirection: "row", justifyContent: "flex-end", gap: 12 }}>
+          <Pressable accessibilityRole="button" disabled={Boolean(pendingDelete && busy[pendingDelete.clave])} onPress={() => setPendingDelete(null)} style={{ minHeight: 44, paddingHorizontal: 12, justifyContent: "center" }}>
+            <Text style={{ color: theme.colors.foregroundMuted }}>{T.cancel}</Text>
+          </Pressable>
+          <Pressable accessibilityRole="button" disabled={!pendingDelete || Boolean(busy[pendingDelete.clave])} onPress={() => { if (pendingDelete) void operate(pendingDelete, "delete"); }} style={{ minHeight: 44, paddingHorizontal: 12, justifyContent: "center" }}>
+            <Text style={{ color: theme.colors.statusDanger }}>{pendingDelete && busy[pendingDelete.clave] ? T.deleting : T.delete}</Text>
+          </Pressable>
+        </View>
+      </Modal.Content>
+    </Modal>
+    </>
   );
 }
