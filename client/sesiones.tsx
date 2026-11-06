@@ -519,7 +519,7 @@ export function SesionesPanel({
       rowAction: {
         flex: 1,
         minWidth: 0,
-        minHeight: 44,
+        minHeight: mobile ? 44 : 32,
         flexDirection: "row" as const,
         alignItems: "center" as const,
         gap: 8,
@@ -558,7 +558,7 @@ export function SesionesPanel({
         flexDirection: "row" as const,
         alignItems: "center" as const,
         gap: 8,
-        paddingVertical: 2,
+        paddingVertical: mobile ? 2 : 1,
         paddingLeft: 9,
         paddingRight: 8,
         borderRadius: 6,
@@ -586,7 +586,7 @@ export function SesionesPanel({
         fontStyle: "italic" as const,
       },
     }),
-    [theme, layout.compact],
+    [theme, layout.compact, mobile],
   );
 
   const fila = (s: Sesion) => {
@@ -788,7 +788,7 @@ export function SesionesPanel({
           !w.available || w.serverId !== host.id,
         )}
         {sectionIsCollapsed(values.collapsed, key, query) ? null : (
-          <View style={{ marginLeft: 20, gap: 4 }}>
+          <View style={{ marginLeft: 20, gap: mobile ? 4 : 2 }}>
             {w.sessions.map(fila)}
             {!w.sessions.length && !w.archived.length ? (
               <Text style={st.vacio}>{T.ninguna}</Text>
