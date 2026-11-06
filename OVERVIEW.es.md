@@ -1,21 +1,11 @@
-Sesiones añade al Explorer del workspace un panel con tus agentes de Paseo ordenados por lo que necesitan de ti. Los agentes se reparten en cuatro grupos plegables: Activas (un permiso pendiente, un error o un turno terminado que aún no has abierto), En progreso, En reposo y Archivadas recientes, que empieza plegado. Cada fila muestra el título del agente, el motivo por el que está en ese grupo o el nombre de su modelo, y cuánto hace de su último cambio. Al pulsar una fila se abre la pestaña del agente.
+Sessions añade un panel al Explorador con la jerarquía Proyecto → Workspace → Sesión, incluidos proyectos y workspaces vacíos. La cabecera muestra el workspace actual, iconos para crear un workspace en su proyecto y buscar, y un botón para crear una sesión en el workspace actual. El signo + de un proyecto crea un workspace; el de un workspace crea una sesión. Se conservan las pestañas This workspace y All.
 
-Un selector arriba muestra los agentes del workspace actual o los de todos los workspaces de todos los hosts conectados en la app, con el proyecto de cada uno y, si hay más de un host, su host. El panel se abre desde el Command Center con "Abrir panel de sesiones". La interfaz sigue el idioma del sistema y está en inglés y en español.
+Los formularios piden nombre y proveedor, sin selector de modelo. Un workspace nuevo está vacío y utiliza el directorio raíz del proyecto. El proveedor elegido será el predeterminado para sus futuras sesiones. Una sesión se crea dentro del workspace seleccionado, sin enviar ningún mensaje. Codex utiliza GPT-6.1 Sol cuando está disponible; otros proveedores utilizan su modelo predeterminado disponible. La creación se limita al host del panel para guardar las preferencias en el host correcto.
 
-Al pulsar un agente archivado, el plugin lo desarchiva primero y luego abre su pestaña. Desarchivar recarga la conversación del agente sin mandarle ningún mensaje. Mientras tanto la fila dice "Recuperando", y si falla el motivo aparece debajo de la fila.
+Cada fila muestra nombre, color de estado y etiqueta. Los nombres largos se recortan y se muestran completos al pasar el cursor en escritorio. El clic derecho o Shift+F10 abre Archivar/Eliminar; Escape o un clic fuera cierra el menú. En móvil, deslizar a la izquierda muestra las acciones. Eliminar requiere confirmación. Abrir una sesión archivada la restaura primero.
 
-## Cómo desarchiva
+La búsqueda mantiene la jerarquía de los resultados. El host guarda los grupos plegados y los proveedores predeterminados de los workspaces. Las sesiones archivadas aparecen plegadas dentro de su workspace; los workspaces históricos ausentes del directorio actual se agrupan plegados en su proyecto. Ya no se muestran favoritos ni contadores de atención.
 
-La API de plugins todavía no permite desarchivar, así que la parte de servidor del plugin usa el CLI de Paseo que viene con el daemon, el paquete de npm o la copia que trae la app de escritorio. Carga una vez el módulo de conexión del CLI para hablar con el daemon local. Si eso falla, lanza `paseo agent reload` con el id del agente como subproceso. No ejecuta nada más y nunca descarga ni instala software. No hace falta configurar nada.
+Al abrir Sessions se añade el panel a todos los workspaces actuales del host y se vuelve al workspace de origen. Cada cliente realiza esta configuración por separado. Las listas cargan todas las páginas y reciben actualizaciones de los directorios. Los proyectos de distintos hosts muestran su host en All.
 
-## Acceso a datos
-
-El panel lee la lista de agentes (títulos, estado, modelo, proyecto, workspace y fechas) y los nombres de los modelos de los proveedores a través de la conexión que la app ya tiene con cada host. La parte de servidor solo se conecta al daemon de la misma máquina. Para ello lee la dirección del daemon, su credencial local y el identificador de cliente del CLI en la carpeta de Paseo, y crea ese identificador si no existe, igual que hace el CLI de Paseo. El plugin no envía nada a ningún otro servicio ni guarda datos propios. Lo único que cambia es el estado de archivo de un agente cuando lo pulsas.
-
-## Limitaciones
-
-- Lista hasta 200 agentes por host, los más recientes.
-- Paseo no dice a los plugins qué pestaña está enfocada, así que la fila marcada es la última que abriste desde el panel.
-- El desarchivado lo hace el daemon donde está instalado el plugin, así que puede fallar con un agente archivado de otro host.
-- Si no encuentra el CLI de Paseo, desarchivar falla con "Paseo CLI not found" y el resto del panel sigue funcionando.
-- La vía rápida depende del módulo de conexión interno del CLI. Si una actualización de Paseo lo cambia, el plugin pasa a `paseo agent reload`, que tarda unos 2 segundos en vez de unos 150 ms.
+El panel lee los metadatos mediante las conexiones existentes de Paseo. Su servidor utiliza el módulo de conexión de la CLI instalada y las credenciales del daemon local. Archivar, restaurar y eliminar solo se ejecutan cuando se solicitan. La restauración y eliminación requieren el host propietario del plugin. Paseo no informa de la pestaña enfocada; la fila resaltada corresponde a la última sesión abierta desde el panel. La interacción real en escritorio y móvil queda pendiente de verificación.
