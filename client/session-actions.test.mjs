@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import * as actions from "./session-actions.ts";
-const { resolveProjectTarget, createEmptySession, sessionAgentChoices } = actions;
+const { resolveProjectTarget, createEmptySession } = actions;
 import { deleteOwnedSession } from "../shared/session-actions.ts";
 import { capturesSwipe, swipeOffset, settlesOpen } from "./swipe-controls.ts";
 
@@ -41,15 +41,15 @@ test("new directory session has no prompt or parent, while current-workspace cre
     agents: { create: async options => { calls.push(["directory", options]); return { id: "a" }; } },
     workspaces: { ref: id => ({ agents: { create: async options => { calls.push([id, options]); return { id: "b" }; } } }) },
   };
-  assert.equal((await createEmptySession(client, { serverId: "h", cwd: "/repo" }, "codex/model-a")).id, "a");
-  assert.equal((await createEmptySession(client, { serverId: "h", cwd: "/task", workspaceId: "w" }, "claude/model-b")).id, "b");
-  assert.deepEqual(calls, [["directory", { config: { provider: "codex/model-a" }, cwd: "/repo" }], ["w", { config: { provider: "claude/model-b" } }]]);
+  assert.equal((await createEmptySession(client, { serverId: "h", cwd: "/repo" }, "  诊断评测  ")).id, "a");
+  assert.equal((await createEmptySession(client, { serverId: "h", cwd: "/task", workspaceId: "w" }, "Review")).id, "b");
+  assert.deepEqual(calls, [["directory", { config: { provider: "codex/gpt-6.1-sol" }, title: "诊断评测", cwd: "/repo" }], ["w", { config: { provider: "codex/gpt-6.1-sol" }, title: "Review" }]]);
 });
 
 test("creation reports provider errors without silently retrying or creating a different session", async () => {
   let attempts = 0;
   const client = { agents: { create: async () => { attempts++; throw new Error("Provider unavailable"); } } };
-  await assert.rejects(createEmptySession(client, { serverId: "h", cwd: "/repo" }, "codex/model-a"), /Provider unavailable/);
+  await assert.rejects(createEmptySession(client, { serverId: "h", cwd: "/repo" }, "  诊断评测  "), /Provider unavailable/);
   assert.equal(attempts, 1);
 });
 
@@ -62,26 +62,16 @@ test("delete refuses a different host before touching the local daemon", async (
   assert.deepEqual(ids, ["a"]);
 });
 
-test("SDK creation refuses bare providers before calling the daemon", async () => {
+test("blank session names are rejected before contacting the daemon", async () => {
   let called = false;
   const client = { agents: { create: async () => { called = true; } } };
-  await assert.rejects(createEmptySession(client, { serverId: "h", cwd: "/repo" }, "codex"), /provider\/model/i);
+  await assert.rejects(createEmptySession(client, { serverId: "h", cwd: "/repo" }, "   "), /name/i);
   assert.equal(called, false);
 });
-test("available agent choices use actual selectable provider/model IDs and their declared default", () => {
-  const entries = [
-    { provider: "codex", status: "ready", label: "Codex", models: [ { id: "other", label: "Other" }, { id: "default", label: "Default", isDefault: true }, { id: "hidden", label: "Hidden", isSelectable: false } ] },
-    { provider: "broken", status: "error", models: [{ id: "x", label: "X" }] },
-    { provider: "empty", status: "ready", models: [] },
-    { provider: "disabled", status: "ready", enabled: false, models: [{ id: "x", label: "X" }] },
-  ];
-  assert.deepEqual(sessionAgentChoices(entries), [{ value: "codex", label: "Codex", models: [{ value: "codex/other", label: "Other" }, { value: "codex/default", label: "Default" }], defaultModel: "codex/default" }]);
-});
-test("model IDs with slashes are preserved, and a creation retry keeps its idempotency key", async () => {
-  const choices = sessionAgentChoices([{ provider: "acp", status: "ready", models: [{ id: "vendor/model", label: "Model" }] }]);
-  assert.equal(choices[0].defaultModel, "acp/vendor/model");
+
+test("named creation retries preserve the fixed model and original request key", async () => {
   const requests = [];
   const client = { agents: { create: async request => { requests.push(request); return { id: "a" }; } } };
-  await createEmptySession(client, { serverId: "h", cwd: "/repo" }, "acp/vendor/model", "same-request");
-  assert.deepEqual(requests, [{ config: { provider: "acp/vendor/model" }, cwd: "/repo", idempotencyKey: "same-request" }]);
+  await createEmptySession(client, { serverId: "h", cwd: "/repo" }, "My session", "same-request");
+  assert.deepEqual(requests, [{ config: { provider: "codex/gpt-6.1-sol" }, title: "My session", cwd: "/repo", idempotencyKey: "same-request" }]);
 });

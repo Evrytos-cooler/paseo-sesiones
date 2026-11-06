@@ -2,7 +2,7 @@ Sessions adds a panel to the workspace Explorer listing your Paseo agents. This 
 
 On mobile, swipe a session left to reveal Archive and Delete; swipe right or tap the row to close the controls. Vertical swipes keep scrolling the list. Only one row is revealed at a time. On desktop, right-click a row for an Archive/Delete context menu; Shift+F10 also opens it, and Escape or clicking outside closes it. Delete asks for confirmation and cannot be undone; archived sessions offer Delete only. Long-press and the accessibility action also reveal controls. Deletion is available from the plugin on the owning host; remote-host rows show a disabled Delete control. Archive uses the session's own host. Failed operations show an error and can be retried.
 
-Use New session beside a directory group to choose an available agent and model on that host and open a separate empty session in the project root. The top New session button creates within the currently open workspace, including when its list is empty. No prompt is sent automatically. Requests are guarded against repeated taps, and retries reuse a creation key. Favorites are no longer shown or used for ordering; sessions follow recent activity.
+Use New session beside a directory group to enter a session name and open a separate empty session using Codex GPT-6.1 Sol (`codex/gpt-6.1-sol`) in the project root. The top New session button creates within the currently open workspace, including when its list is empty. No prompt is sent automatically. Requests are guarded against repeated taps, and retries reuse a creation key. Favorites are no longer shown or used for ordering; sessions follow recent activity.
 
 Collapsed groups are saved on the host and shared by its authorized clients, including mobile. New directory groups start expanded; archived sessions start collapsed. Preferences survive plugin reloads and daemon restarts. The panel reports loading and save failures and offers Reload preferences after a failure or conflict.
 
@@ -18,7 +18,7 @@ The plugin API can't unarchive agents yet, so the plugin's server part uses the 
 
 ## Data access
 
-The panel reads the agent list (titles, status, model, project, workspace and timestamps) and the providers' model names through the app's existing connection to each host. The server part connects only to the daemon on the same machine. To do so it reads the daemon's address, its local credential and the CLI's client ID from the Paseo home directory, creating the client ID file if it doesn't exist, exactly as the Paseo CLI does. The plugin sends nothing to any other service and stores no data of its own. The only change it makes is unarchiving an agent when you click it.
+The panel reads the agent list (titles, status, model, project, workspace and timestamps) and the providers' model names through the app's existing connection to each host. The server part connects only to the daemon on the same machine. To do so it reads the daemon's address, its local credential and the CLI's client ID from the Paseo home directory, creating the client ID file if it doesn't exist, exactly as the Paseo CLI does. The plugin uses the host settings API to persist collapsed groups, creates named empty sessions, and archives, restores or permanently deletes sessions when requested. Empty-session creation sends no initial prompt.
 
 ## Limitations
 
