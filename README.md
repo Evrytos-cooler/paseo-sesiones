@@ -87,7 +87,7 @@ New session asks only for the session name, then opens an empty Codex GPT-6.1 So
 
 ## Limitations
 
-- It lists up to 200 agents per host, the most recent ones.
+- It loads every agent-directory page. A shared cache and one observation per host avoid duplicate loads across workspace panels; virtual lists mount only the current window.
 - Paseo doesn't tell the plugin which tab you have focused, so the highlighted row is the last one
   you opened from the panel, not necessarily the one you are looking at.
 - Listing doesn't require installing the plugin on every host, because it uses the app's
@@ -98,6 +98,18 @@ New session asks only for the session name, then opens an empty Codex GPT-6.1 So
   `PATH`. It reuses the CLI's connection, so each unarchive takes about 150 ms. If that fails, it
   runs `paseo agent reload`, which works the same but takes about 2 s. If it can't find the CLI at
   all, the row says "Paseo CLI not found" and the rest of the panel keeps working.
+
+## Reliability and mobile behavior
+
+Collapse preferences update immediately and save through a serialized, rebasing queue. Temporary load/save failures retry automatically with capped backoff; pending changes are kept. Invalid documents are not reset automatically. Manual-order saves also retry automatically and share one host store.
+
+Archive hides the selected session tree immediately. On the plugin's owning host, a persistent daemon-side queue archives independent descendants concurrently (at most four requests per host), waits for descendants before their parent, and retries transient failures after fresh state reads. You can keep using the panel or close the app while the daemon works. Pending jobs resume after a plugin/daemon restart on the first Sessions status or enqueue request. Failed jobs restore remaining active rows and offer Retry. Selecting a parent and its children creates one tree job, not one job per selected child.
+
+Remote-host archives retain the in-app compatibility engine: they continue across panel switches, but closing the app stops that fallback. Server-side queues are restricted to the owning host. Archive never deletes TASK files or worktrees.
+
+Delete checks the target's state and sends only one destructive request. After an uncertain response it reads state rather than automatically resending deletion. The five-second Undo window remains. Errors retain the actual cause instead of a generic failure message.
+
+Compact web layouts use mobile controls too. Active and archived trees use bounded virtual lists, with wrapped mobile titles and touch-sized actions. Section toggles match the sidebar's trailing hover/touch chevron. Dragging uses a floating preview and placeholder; native long-press arming gives way to scrolling/swiping before activation. Reduce Motion disables preview entry animation.
 
 ## Development
 
