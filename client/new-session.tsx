@@ -209,7 +209,7 @@ export function CreationDialog({
           {isWorkspace ? "Workspace name" : T.sessionName}
         </Text>
         <NameDialogInput
-          // Let the native IME own marked text; controlled value echoes can replace candidates.
+          selectTextOnFocus
           {...(nativeInput ? { defaultValue: "" } : { value: name })}
           onChangeText={changeName}
           onEndEditing={nativeInput ? event => changeName(event.nativeEvent.text) : undefined}

@@ -1149,6 +1149,7 @@ export function SesionesPanel({
         {searchOpen ? (
           <View style={st.searchBox}>
             <TextInput
+              autoFocus
               style={st.search}
               value={query}
               editable={!batchRunning}
