@@ -7,6 +7,7 @@ import { promisify } from "node:util";
 import type { RpcInput } from "@getpaseo/plugin";
 import { deleteSession, deleteOwnedSession } from "../shared/session-actions";
 import type { desarchivar } from "../shared/desarchivar";
+import { deleteAgentReliably, type DeleteAgentDirectory } from "./delete-reliability";
 
 const ejecutar = promisify(execFile);
 
@@ -64,7 +65,15 @@ const MODULO_CONEXION = CLI ? pathToFileURL(join(CLI, "dist", "utils", "client.j
 const PASEO = ejecutableCli(CLI);
 const HOME_PASEO = process.env.PASEO_HOME || join(homedir(), ".paseo");
 
-type Daemon = { refreshAgent(agentId: string): Promise<unknown>; deleteAgent(agentId: string): Promise<void>; getLastServerInfoMessage(): { serverId: string } | null; close(): Promise<void> };
+type Daemon = {
+  refreshAgent(agentId: string): Promise<unknown>;
+  deleteAgent(agentId: string): Promise<void>;
+  fetchAgent(input: { agentId: string }): Promise<{ agent: { status?: string | null } | null } | null>;
+  cancelAgent(agentId: string): Promise<void>;
+  getConnectionState(): { status: string };
+  getLastServerInfoMessage(): { serverId: string } | null;
+  close(): Promise<void>;
+};
 type ModuloConexion = { connectToDaemon(opciones: { target: { kind: "instance"; home: string } }): Promise<Daemon> };
 
 let conexion: Promise<Daemon> | null = null;
@@ -133,14 +142,75 @@ export async function desarchivarAgente({ agentId }: RpcInput<typeof desarchivar
   }
 }
 
+// La verificación de estado es una lectura skipQueue y normalmente tarda milisegundos.
+const PLAZO_VERIFICACION_MS = 15_000;
+// La cancelación es solo mejor esfuerzo: no debe añadir una espera de 60 s antes del borrado.
+const PLAZO_CANCELACION_MS = 10_000;
+
+// El cliente del CLI se crea con reconnect desactivado. Si el daemon se reinició, el socket
+// cacheado queda muerto y toda operación posterior fallaría hasta recargar el plugin: se
+// detecta antes de enviar nada y se abre una conexión nueva (esto no reenvía ninguna petición).
+async function obtenerDaemon(): Promise<Daemon> {
+  const prometida = conectar();
+  const daemon = await conPlazo(prometida, 20_000);
+  const estado = daemon.getConnectionState().status;
+  if (estado !== "connected" && estado !== "connecting") {
+    olvidar(prometida);
+    return conPlazo(conectar(), 20_000);
+  }
+  return daemon;
+}
+
+function reiniciarSiDesconectado(daemon: Daemon) {
+  const estado = daemon.getConnectionState().status;
+  if (estado === "connected" || estado === "connecting" || !conexion) return;
+  olvidar(conexion);
+}
+
 // A delete is never automatically retried after an uncertain response.
 export async function eliminarAgente(input: RpcInput<typeof deleteSession>) {
+  let daemon: Daemon;
   try {
-    const daemon = await conPlazo(conectar(), 20_000);
-    await deleteOwnedSession(input, daemon.getLastServerInfoMessage()?.serverId,
-      id => conPlazo(daemon.deleteAgent(id), 30_000));
+    daemon = await obtenerDaemon();
+  } catch (error) {
+    return { ok: false, error: error instanceof Error ? error.message : String(error) };
+  }
+  // Toda LECTURA de estado pide una conexión sana en cada llamada. Si el ACK del delete se
+  // pierde por una caída del socket, la verificación posterior no puede reutilizar ese socket
+  // muerto (se quedaría en uncertain para siempre): se reconecta y se lee el estado real.
+  // Reconectar solo reenvía lecturas, nunca el DELETE, que sigue siendo de un solo envío.
+  const leerAgente = async (id: string) => {
+    const sano = await obtenerDaemon();
+    // El daemon reconectado sigue siendo el del dueño: mismo serverId, o no se lee nada.
+    if (sano.getLastServerInfoMessage()?.serverId !== input.serverId)
+      throw new Error("Open Sessions on the session's own host to delete it.");
+    const resultado = await conPlazo(sano.fetchAgent({ agentId: id }), PLAZO_VERIFICACION_MS);
+    return resultado?.agent ?? null;
+  };
+  const directorio: DeleteAgentDirectory = {
+    fetch: leerAgente,
+    // Mejor esfuerzo y con plazo corto: un fallo o timeout no impide que el daemon interrumpa
+    // el proceso durante closeAgent() del propio borrado.
+    cancel: (id) =>
+      conPlazo(daemon.cancelAgent(id), PLAZO_CANCELACION_MS).catch(() => undefined),
+    // Sin plazo propio: el SDK ya impone su timeout de 60 s. Un plazo de 30 s aquí producía
+    // fracasos ficticios cuando el daemon completaba el borrado unos segundos después.
+    // Se invoca exactamente una vez; tras un fallo nunca se reenvía, se verifica estado.
+    remove: (id) => daemon.deleteAgent(id),
+  };
+  try {
+    // La validación de dueño se mantiene; el borrado fiable (preflight, un solo delete,
+    // verificación de estado con conexión sana) va dentro del callback y nunca reenvía.
+    await deleteOwnedSession(input, daemon.getLastServerInfoMessage()?.serverId, (id) =>
+      deleteAgentReliably(directorio, id).then((veredicto) => {
+        if (veredicto.kind === "deleted" || veredicto.kind === "already_gone") return;
+        throw new Error(veredicto.reason);
+      }),
+    );
     return { ok: true };
   } catch (error) {
+    // No reintenta nada: solo permite que la siguiente operación use una conexión sana.
+    reiniciarSiDesconectado(daemon);
     return { ok: false, error: error instanceof Error ? error.message : String(error) };
   }
 }

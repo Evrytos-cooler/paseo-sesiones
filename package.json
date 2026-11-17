@@ -22,7 +22,7 @@
   ],
   "scripts": {
     "typecheck": "tsc --noEmit",
-    "test": "node --experimental-strip-types --test client/*.test.mjs"
+    "test": "node --experimental-strip-types --test client/*.test.mjs server/*.test.mjs"
   },
   "devDependencies": {
     "@getpaseo/plugin": "0.12.0",
