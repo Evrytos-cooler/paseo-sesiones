@@ -3,7 +3,8 @@ import {
   getPaseoClient,
   type PluginWorkspacePanelProps,
 } from "@getpaseo/plugin/client";
-import { Modal, TextInput } from "@getpaseo/plugin/client/react-native";
+import { Modal } from "@getpaseo/plugin/client/react-native";
+import { NameDialogContent, NameDialogInput } from "./name-dialog";
 import { SettingsSelect } from "@getpaseo/plugin/client/ui";
 import { useEffect, useRef, useState } from "react";
 import { Platform, Text, View } from "react-native";
@@ -197,7 +198,7 @@ export function CreationDialog({
         if (!open && !busy.current) onClose();
       }}
     >
-      <Modal.Content>
+      <NameDialogContent>
         <Text style={{ color: theme.colors.foregroundMuted }} numberOfLines={2}>
           {intent.kind === "workspace"
             ? intent.project.projectCustomName ||
@@ -207,7 +208,7 @@ export function CreationDialog({
         <Text style={{ color: theme.colors.foreground }}>
           {isWorkspace ? "Workspace name" : T.sessionName}
         </Text>
-        <TextInput
+        <NameDialogInput
           // Let the native IME own marked text; controlled value echoes can replace candidates.
           {...(nativeInput ? { defaultValue: "" } : { value: name })}
           onChangeText={changeName}
@@ -218,7 +219,6 @@ export function CreationDialog({
             isWorkspace ? "Enter a workspace name" : T.sessionNamePlaceholder
           }
           placeholderTextColor={theme.colors.foregroundMuted}
-          autoFocus
           autoCorrect={false}
           maxLength={200}
           returnKeyType="done"
@@ -313,7 +313,7 @@ export function CreationDialog({
             </Text>
           </Pressable>
         </View>
-      </Modal.Content>
+      </NameDialogContent>
     </Modal>
   );
 }

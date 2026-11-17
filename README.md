@@ -111,6 +111,8 @@ Delete checks the target's state and sends only one destructive request. After a
 
 Compact web layouts use mobile controls too. Active and archived trees use bounded virtual lists, with single-line ellipsized titles and touch-sized actions. Hovering a title reveals its full name in desktop and compact web layouts. Section toggles match the sidebar's trailing hover/touch chevron. Dragging uses a floating preview and placeholder; native long-press arming gives way to scrolling/swiping before activation. Reduce Motion disables preview entry animation.
 
+Name dialogs focus their input as soon as the visible form is laid out, without waiting for provider loading. Rename selects the current name. A single post-layout focus attempt recovers from sheet keyboard dismissal; typing, Tab or clicking another control cancels it. Deletion confirmations do not acquire name-input focus.
+
 ## Development
 
 ```bash

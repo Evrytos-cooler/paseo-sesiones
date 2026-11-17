@@ -1,7 +1,8 @@
 import { useState } from "react";
 import { getPaseoClient, useRpc, type PluginWorkspacePanelProps } from "@getpaseo/plugin/client";
 import { Modal } from "@getpaseo/plugin/client/react-native";
-import { Text, TextInput, View } from "react-native";
+import { Text, View } from "react-native";
+import { NameDialogContent, NameDialogInput } from "./name-dialog";
 import { Pressable } from "./hover-pressable";
 import { renameSession } from "../shared/session-actions";
 export type ManageTarget = {kind: "session" | "workspace"; id:string; serverId:string; name:string; deleting?:boolean};
@@ -19,9 +20,9 @@ export function ManageDialog({target, theme, onClose, onDone}: {target:ManageTar
  } else await client.workspaces.ref(target.id).setTitle(name.trim());
  onDone();onClose();
  }catch(e){setError(e instanceof Error?e.message:String(e));}finally{setBusy(false);}};
- return <Modal title={target.deleting ? "Delete workspace" : "Rename"} open onOpenChange={open=>{if(!open&&!busy)onClose();}}><Modal.Content>
- {target.deleting ? <Text style={{color:theme.colors.foreground}}>Remove “{target.name}” and its sessions from Paseo? Local project files will be kept.</Text> : <TextInput autoFocus value={name} onChangeText={setName} editable={!busy} maxLength={200} accessibilityLabel="Name" onSubmitEditing={()=>void submit()} style={{color:theme.colors.foreground,borderColor:theme.colors.border,borderWidth:1,borderRadius:6,padding:10}}/>}
+ return <Modal title={target.deleting ? "Delete workspace" : "Rename"} open onOpenChange={open=>{if(!open&&!busy)onClose();}}><NameDialogContent>
+ {target.deleting ? <Text style={{color:theme.colors.foreground}}>Remove “{target.name}” and its sessions from Paseo? Local project files will be kept.</Text> : <NameDialogInput selectTextOnFocus value={name} onChangeText={setName} editable={!busy} maxLength={200} accessibilityLabel="Name" onSubmitEditing={()=>void submit()} style={{color:theme.colors.foreground,borderColor:theme.colors.border,borderWidth:1,borderRadius:6,padding:10}}/>}
  {error?<Text accessibilityRole="alert" style={{color:theme.colors.statusDanger}}>{error}</Text>:null}
  <View style={{flexDirection:"row",justifyContent:"flex-end",gap:8}}>{["Cancel",target.deleting?"Delete":"Save"].map((label,i)=><Pressable key={label} disabled={busy||Boolean(i&&!target.deleting&&!name.trim())} onPress={()=>i?void submit():onClose()} style={{padding:10}}><Text style={{color:i&&target.deleting?theme.colors.statusDanger:theme.colors.foreground}}>{busy&&i?"Saving…":label}</Text></Pressable>)}</View>
- </Modal.Content></Modal>;
+ </NameDialogContent></Modal>;
 }
