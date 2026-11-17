@@ -35,7 +35,9 @@ export function buildHierarchy<S extends SessionInfo>(
   projects: readonly ProjectInfo[],
   workspaces: readonly WorkspaceInfo[],
   sessions: readonly S[],
-  scope?: { serverId: string; workspaceId: string },
+  scope?:
+    | { serverId: string; workspaceId: string }
+    | { serverId: string; projectId: string },
   query = "",
 ) {
   const pmap = new Map(
@@ -94,7 +96,8 @@ export function buildHierarchy<S extends SessionInfo>(
   for (const s of sessions) {
     if (
       scope &&
-      (s.serverId !== scope.serverId || s.workspaceId !== scope.workspaceId)
+      (s.serverId !== scope.serverId ||
+        ("workspaceId" in scope && s.workspaceId !== scope.workspaceId))
     )
       continue;
     const project =
@@ -135,12 +138,19 @@ export function buildHierarchy<S extends SessionInfo>(
   const matches = (text: string) =>
     words.every((word) => text.toLowerCase().includes(word));
   return [...pmap.values()]
+    .filter(
+      (p) =>
+        !scope ||
+        !("projectId" in scope) ||
+        (p.serverId === scope.serverId && p.projectId === scope.projectId),
+    )
     .map((p) => ({
       ...p,
       workspaces: p.workspaces
         .filter(
           (w) =>
             !scope ||
+            "projectId" in scope ||
             (w.serverId === scope.serverId && w.id === scope.workspaceId),
         )
         .map((w) => {
@@ -166,15 +176,12 @@ export function buildHierarchy<S extends SessionInfo>(
     }))
     .filter(
       (p) =>
-        (!scope && !words.length) ||
+        ((!scope || "projectId" in scope) && !words.length) ||
         p.workspaces.length ||
-        (!scope && matches(p.projectCustomName || p.projectDisplayName)),
+        ((!scope || "projectId" in scope) &&
+          matches(p.projectCustomName || p.projectDisplayName)),
     )
-    .sort((a, b) =>
-      (a.projectCustomName || a.projectDisplayName).localeCompare(
-        b.projectCustomName || b.projectDisplayName,
-      ),
-    );
+;
 }
 export async function listAllPages<T>(
   list: (cursor?: string) => Promise<{

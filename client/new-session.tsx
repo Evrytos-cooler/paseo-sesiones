@@ -1,3 +1,4 @@
+import { Pressable } from "./hover-pressable";
 import {
   getPaseoClient,
   useSettings,
@@ -6,7 +7,7 @@ import {
 import { Modal, TextInput } from "@getpaseo/plugin/client/react-native";
 import { SettingsSelect } from "@getpaseo/plugin/client/ui";
 import { useEffect, useRef, useState } from "react";
-import { Pressable, Text, View } from "react-native";
+import { Platform, Text, View } from "react-native";
 import { workspaceDefaults } from "../shared/workspace-defaults";
 import {
   createEmptySession,
@@ -37,6 +38,8 @@ export function CreationDialog({
 }: Props) {
   const defaults = useSettings(workspaceDefaults);
   const [name, setName] = useState("");
+  const nameRef = useRef("");
+  const nativeInput = Platform.OS === "ios" || Platform.OS === "android";
   const [providers, setProviders] = useState<ProviderInfo[]>([]);
   const [provider, setProvider] = useState("");
   const [loading, setLoading] = useState(true);
@@ -86,15 +89,20 @@ export function CreationDialog({
         ? defaults.values.providers[identity(serverId, intent.workspace.id)]
         : "codex";
     setProvider(
+      (intent.kind === "session"
+        ? providers.find((p) => p.provider === "pi-codex")?.provider
+        : undefined) ||
       providers.find((p) => p.provider === preferred)?.provider ||
         providers.find((p) => p.provider === "codex")?.provider ||
         providers[0].provider,
     );
   }, [provider, providers, defaults, intent, serverId]);
   const create = async () => {
+    // End-edit events can commit a CJK candidate before React renders the new name.
+    const requestedName = nameRef.current;
     if (
       busy.current ||
-      !name.trim() ||
+      !requestedName.trim() ||
       !provider ||
       defaults.status !== "ready"
     )
@@ -119,7 +127,7 @@ export function CreationDialog({
           const workspace = await createEmptyWorkspace(
             client,
             project,
-            name,
+            requestedName,
             key.current,
           );
           requestWorkspace.current = workspace.id;
@@ -157,7 +165,7 @@ export function CreationDialog({
             workspaceId: current.id,
             cwd: current.workspaceDirectory || current.projectRootPath,
           },
-          name,
+          requestedName,
           key.current,
           model,
         );
@@ -184,6 +192,12 @@ export function CreationDialog({
     if (!requestWorkspace.current)
       key.current = `sesiones-${Date.now()}-${Math.random().toString(36).slice(2)}`;
   };
+  const changeName = (value: string) => {
+    if (nameRef.current === value) return;
+    nameRef.current = value;
+    changeKey();
+    setName(value);
+  };
   return (
     <Modal
       title={isWorkspace ? "New workspace" : T.newSession}
@@ -203,11 +217,10 @@ export function CreationDialog({
           {isWorkspace ? "Workspace name" : T.sessionName}
         </Text>
         <TextInput
-          value={name}
-          onChangeText={(value) => {
-            changeKey();
-            setName(value);
-          }}
+          // Let the native IME own marked text; controlled value echoes can replace candidates.
+          {...(nativeInput ? { defaultValue: "" } : { value: name })}
+          onChangeText={changeName}
+          onEndEditing={nativeInput ? event => changeName(event.nativeEvent.text) : undefined}
           editable={!creating && !created}
           accessibilityLabel={isWorkspace ? "Workspace name" : T.sessionName}
           placeholder={
@@ -218,9 +231,9 @@ export function CreationDialog({
           autoCorrect={false}
           maxLength={200}
           returnKeyType="done"
-          onSubmitEditing={() => {
-            if (canCreate) void create();
-          }}
+          onSubmitEditing={nativeInput
+            ? event => changeName(event.nativeEvent.text)
+            : () => { if (canCreate) void create(); }}
           style={{
             minHeight: 44,
             borderWidth: 1,
@@ -304,7 +317,7 @@ export function CreationDialog({
               opacity: canCreate ? 1 : 0.4,
             }}
           >
-            <Text style={{ color: theme.colors.accent }}>
+            <Text style={{ color: theme.colors.foreground }}>
               {creating ? T.creating : created ? "Retry" : T.create}
             </Text>
           </Pressable>

@@ -1,3 +1,4 @@
+import { Pressable } from "./hover-pressable";
 import type { PluginWorkspacePanelProps } from "@getpaseo/plugin/client";
 import { Icon } from "@getpaseo/plugin/client/react-native";
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
@@ -5,7 +6,6 @@ import {
   Animated,
   Modal as NativeModal,
   PanResponder,
-  Pressable,
   Text,
   View,
   useWindowDimensions,
@@ -25,6 +25,7 @@ type Props = {
   onOpenChange(open: boolean): void;
   onArchive(): void;
   onDelete(): void;
+  onRename(): void;
   children: ReactNode;
 };
 export function SwipeableSession(props: Props) {
@@ -102,16 +103,16 @@ export function SwipeableSession(props: Props) {
       }),
     [offset],
   );
-  const action = (kind: "archive" | "delete") => {
+  const action = (kind: "archive" | "delete" | "rename") => {
     const deleting = kind === "delete";
     const blocked = disabled || (deleting && !canDelete);
-    const color = deleting ? theme.colors.statusDanger : theme.colors.accent;
+    const color = deleting ? theme.colors.statusDanger : theme.colors.foreground;
     return (
       <Pressable
         ref={!archived && deleting ? undefined : firstAction}
         accessibilityRole={mobile ? "button" : "menuitem"}
         accessibilityLabel={
-          deleting
+          kind === "rename" ? `Rename ${name}` : deleting
             ? canDelete
               ? T.deleteSession(name)
               : T.deleteOnHost
@@ -122,12 +123,13 @@ export function SwipeableSession(props: Props) {
         onPress={(event) => {
           event.stopPropagation();
           props.onOpenChange(false);
-          if (deleting) props.onDelete();
+          if (kind === "rename") props.onRename();
+          else if (deleting) props.onDelete();
           else props.onArchive();
         }}
         style={({ pressed }) => ({
           width: mobile ? 76 : 190,
-          minHeight: 48,
+          minHeight: mobile ? 48 : 32,
           paddingHorizontal: mobile ? 0 : 14,
           flexDirection: mobile ? "column" : "row",
           alignItems: "center",
@@ -137,9 +139,9 @@ export function SwipeableSession(props: Props) {
           opacity: blocked ? 0.4 : pressed ? 0.6 : 1,
         })}
       >
-        <Icon name={deleting ? "Trash2" : "Archive"} size={17} color={color} />
+        <Icon name={deleting ? "Trash2" : kind === "rename" ? "Pencil" : "Archive"} size={17} color={color} />
         <Text style={{ color, fontSize: mobile ? 11 : 13 }}>
-          {deleting ? T.delete : T.archive}
+          {deleting ? T.delete : kind === "rename" ? "Rename" : T.archive}
         </Text>
       </Pressable>
     );
@@ -211,16 +213,18 @@ export function SwipeableSession(props: Props) {
                 left: Math.max(8, Math.min(point.x, viewport.width - 198)),
                 top: Math.max(
                   8,
-                  Math.min(point.y, viewport.height - (archived ? 56 : 104)),
+                  Math.min(point.y, viewport.height - (archived ? 80 : 112)),
                 ),
                 width: 190,
                 backgroundColor: theme.colors.surface2,
-                borderRadius: 8,
+                borderRadius: 10,
+                paddingVertical: 4,
                 borderWidth: 1,
                 borderColor: theme.colors.border,
                 overflow: "hidden",
               }}
             >
+              {action("rename")}
               {!archived ? action("archive") : null}
               {action("delete")}
             </View>

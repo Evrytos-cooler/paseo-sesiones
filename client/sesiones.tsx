@@ -1,3 +1,17 @@
+import { archiveSessionTree } from "./archive-session-tree";
+import { OrderSaveNotice } from "./order-save-notice";
+import type { AgentPermissionRequest } from "@getpaseo/protocol/agent-types";
+import { approvalNotices } from "./approval-notices";
+import { ApprovalToast } from "./approval-toast";
+import { useSessionShortcuts } from "./web";
+import { SubagentOverlay } from "./subagent-overlay";
+import { groupSubagents, isEmptySession, parentSessionId } from "./subagents";
+import { SubagentIcons } from "./subagent-icons";
+import { sessionDeletes } from "./deferred-delete";
+import { UndoDeleteToast } from "./undo-delete-toast";
+import { sessionSelection } from "./session-selection";
+import { ManageDialog, type ManageTarget } from "./manage-dialog";
+import { Pressable } from "./hover-pressable";
 import {
   getPaseoClient,
   type PluginWorkspacePanelProps,
@@ -5,16 +19,22 @@ import {
   useRpc,
   useSettings,
 } from "@getpaseo/plugin/client";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { Icon, Modal } from "@getpaseo/plugin/client/react-native";
-import { Pressable, ScrollView, Text, TextInput, View } from "react-native";
+import { ScrollView, Text, TextInput, View } from "react-native";
 import { desarchivar } from "../shared/desarchivar";
 import { T } from "./textos";
 import { buildHierarchy, listAllPages, type WorkspaceInfo } from "./hierarchy";
 import { useCatalog, type Catalog } from "./catalog";
 import { synchronizeDefaultPanels } from "./default-panels";
 import type { PanelSyncResult } from "./panel-sync";
-import { sectionIsCollapsed, sortSessions } from "./session-list";
+import { sectionIsCollapsed } from "./session-list";
+import { useManualOrder } from "./use-manual-order";
+import { groupKey, orderItems, type Inventory } from "./manual-order";
+import { DragProvider, SortableRow, type ScrollMetrics } from "./sortable";
+import { StatusTag } from "./status-tag";
+import { archiveTargets, canDeleteSelection, executeBatch, selectedInScope, type BatchProgress } from "./batch-actions";
+import { BatchToolbar } from "./batch-controls";
 import { SwipeableSession } from "./swipeable-session";
 import { CreationDialog, type CreationIntent } from "./new-session";
 import { deleteSession } from "../shared/session-actions";
@@ -43,6 +63,8 @@ interface Sesion {
   updatedAt: string;
   archivedAt: string | null;
   requiresAttention: boolean;
+  lastUserMessageAt?: string | null;
+  parentAgentId?: string | null;
   attentionReason: "finished" | "error" | "permission" | null;
   permisos: number;
 }
@@ -57,9 +79,12 @@ type Snapshot = {
   updatedAt: string;
   archivedAt?: string | null;
   requiresAttention?: boolean;
+  lastUserMessageAt?: string | null;
   attentionReason?: "finished" | "error" | "permission" | null;
-  pendingPermissions?: readonly unknown[];
+  pendingPermissions?: readonly AgentPermissionRequest[];
   internal?: boolean;
+  parentAgentId?: string | null;
+  labels?: Record<string, string>;
 };
 
 type Lugar =
@@ -115,6 +140,8 @@ function aSesion(
     updatedAt: agent.updatedAt,
     archivedAt: agent.archivedAt ?? null,
     requiresAttention: agent.requiresAttention ?? false,
+    parentAgentId: parentSessionId(agent, previous?.parentAgentId),
+    lastUserMessageAt: agent.lastUserMessageAt === undefined ? previous?.lastUserMessageAt : agent.lastUserMessageAt,
     attentionReason: agent.attentionReason ?? null,
     permisos: agent.pendingPermissions?.length ?? 0,
   };
@@ -173,13 +200,13 @@ function useSesionesDeHost(
       for (const { agent, project } of entries)
         if (!agent.internal)
           m.set(agent.id, aSesion(agent, serverId, host, project));
+      approvalNotices.replaceHost(serverId, host, entries.map(entry => entry.agent));
       setSesiones(m);
     };
     const client = getPaseoClient(serverId);
     const options = {
       includeBackground: true,
       filter: { includeArchived: true, includeBackground: true },
-      sort: [{ key: "updated_at" as const, direction: "desc" as const }],
       signal: vida.signal,
     };
     let owned: { release(): Promise<void> } | undefined;
@@ -225,6 +252,8 @@ function useSesionesDeHost(
             if (message.type !== "agent_update") return;
             if (loading) again = true;
             const u = message.payload;
+            if (u.kind === "upsert") approvalNotices.upsert(serverId, host, u.agent);
+            else approvalNotices.remove(serverId, u.agentId);
             setSesiones((prev) => {
               const m = new Map(prev);
               if (u.kind === "upsert") {
@@ -339,6 +368,7 @@ export function SesionesPanel({
   const [refresh, setRefresh] = useState(0);
   const [intent, setIntent] = useState<CreationIntent | null>(null);
   const [searchOpen, setSearchOpen] = useState(false);
+  const [archivesOpen, setArchivesOpen] = useState(false);
   const onCatalog = useCallback((serverId: string, catalog: Catalog) => {
     setCatalogs((prev) =>
       prev[serverId] === catalog ? prev : { ...prev, [serverId]: catalog },
@@ -393,14 +423,45 @@ export function SesionesPanel({
   const alternar = (key: string) =>
     void savePreferences(setCollapsed(values, key, !values.collapsed[key]));
   const mobile = layout.platform !== "web";
+  const [manage, setManage] = useState<ManageTarget | null>(null);
+  const [workspaceMenu, setWorkspaceMenu] = useState<string | null>(null);
   const [revealed, setRevealed] = useState<string | null>(null);
   const [busy, setBusy] = useState<Record<string, "archive" | "delete">>({});
   const actionLocks = useRef(new Set<string>());
-  const [pendingDelete, setPendingDelete] = useState<Sesion | null>(null);
+  const deferredDelete = sessionDeletes;
+  const deletion = useSyncExternalStore(deferredDelete.subscribe, deferredDelete.getSnapshot, deferredDelete.getSnapshot);
   const deleteRpc = useRpc(deleteSession);
-  // El SDK no dice qué pestaña está enfocada: se marca la última abierta desde aquí.
-  const [abierta, setAbierta] = useState<string | null>(null);
-  const [alcance, setAlcance] = useState<"workspace" | "todos">("todos");
+  const [selecting, setSelecting] = useState(false);
+  const [selectedKeys, setSelectedKeys] = useState<Set<string>>(() => new Set());
+  const [batchRunning, setBatchRunning] = useState(false);
+  const batchLock = useRef(false);
+  const [batchProgress, setBatchProgress] = useState<BatchProgress | null>(null);
+  const [retainedTargets, setRetainedTargets] = useState<Sesion[]>([]);
+  const resetSelection = () => {
+    if (batchLock.current) return;
+    setSelectedKeys(new Set());
+    setRetainedTargets([]);
+    setBatchProgress(null);
+  };
+  useEffect(() => {
+    // Do not erase the progress/failed targets of a confirmed batch on panel reuse.
+    if (batchLock.current) return;
+    setRetainedTargets([]);
+    setSelecting(false);
+    setSelectedKeys(new Set());
+    setBatchProgress(null);
+  }, [host.id, workspaceId]);
+  // The SDK does not expose focused tabs. Share Sessions navigation across panel instances.
+  const abierta = useSyncExternalStore(sessionSelection.subscribe, sessionSelection.getSnapshot, sessionSelection.getSnapshot);
+  const sharedNavigation = useMemo(() => navigation ? {
+    ...navigation,
+    openAgent: (input: Parameters<NonNullable<typeof navigation>["openAgent"]>[0]) => {
+      navigation.openAgent(input);
+      setArchivesOpen(false);
+      sessionSelection.select(input.serverId ?? host.id, input.agentId);
+    },
+  } : undefined, [navigation, host.id]);
+  const [alcance, setAlcance] = useState<"project" | "todos">("todos");
   // Una archivada no se abre con openAgent: Paseo la ignora. Se desarchiva primero en el
   // daemon (RPC del plugin) y luego se abre. Mientras, la fila dice "Recuperando".
   const desarchivarRpc = useRpc(desarchivar);
@@ -412,9 +473,8 @@ export function SesionesPanel({
       return;
     }
     if (actionLocks.current.has(s.clave)) return;
-    setAbierta(s.clave);
     if (!s.archivedAt) {
-      navigation?.openAgent({ agentId: s.id, serverId: s.serverId });
+      sharedNavigation?.openAgent({ agentId: s.id, serverId: s.serverId });
       return;
     }
     if (recuperando) return;
@@ -423,7 +483,7 @@ export function SesionesPanel({
     try {
       if (s.serverId !== host.id) throw new Error(T.deleteOnHost);
       const r = await desarchivarRpc({ agentId: s.id });
-      if (r.ok) navigation?.openAgent({ agentId: s.id, serverId: s.serverId });
+      if (r.ok) sharedNavigation?.openAgent({ agentId: s.id, serverId: s.serverId });
       else setFallos((f) => ({ ...f, [s.clave]: r.error ?? T.noRecuperada }));
     } catch (error: unknown) {
       setFallos((f) => ({
@@ -436,38 +496,136 @@ export function SesionesPanel({
   };
 
   const operate = async (s: Sesion, action: "archive" | "delete") => {
-    if (actionLocks.current.has(s.clave) || recuperando === s.clave) return;
+    if (actionLocks.current.has(s.clave) || recuperando === s.clave) return false;
     actionLocks.current.add(s.clave);
     setBusy((prev) => ({ ...prev, [s.clave]: action }));
     setFallos(({ [s.clave]: _, ...rest }) => rest);
     try {
       if (action === "archive")
-        await getPaseoClient(s.serverId).agents.ref(s.id).archive();
+        await archiveSessionTree(s.serverId, s.id, () => getPaseoClient(s.serverId));
       else {
         if (s.serverId !== host.id) throw new Error(T.deleteOnHost);
         const result = await deleteRpc({ agentId: s.id, serverId: s.serverId });
         if (!result.ok) throw new Error(result.error || T.actionFailed);
-        setPendingDelete(null);
       }
       setRevealed(null);
+      return true;
     } catch (e) {
       setFallos((prev) => ({
         ...prev,
         [s.clave]: e instanceof Error ? e.message : String(e),
       }));
+      return false;
     } finally {
       actionLocks.current.delete(s.clave);
       setBusy(({ [s.clave]: _, ...rest }) => rest);
     }
   };
 
-  const tree = buildHierarchy(
+  const requestDelete = (targets: readonly Sesion[]) => {
+    if (batchLock.current || !canDeleteSelection(targets, host.id)) return;
+    const available = targets.filter(s => !actionLocks.current.has(s.clave) && recuperando !== s.clave);
+    if (!available.length) return;
+    const accepted = deferredDelete.stage(available, async s => {
+      if (!await operate(s, "delete")) throw new Error(`${s.title || s.id}: deletion failed. Check the session state before retrying.`);
+    });
+    if (accepted) {
+      setRevealed(null);
+      setSelectedKeys(previous => new Set([...previous].filter(key => !available.some(s => s.clave === key))));
+      setRetainedTargets([]);
+      setBatchProgress(null);
+    }
+  };
+  const displayedSessions = [...sesiones.values()].filter(s => !deletion.hidden.has(s.clave));
+
+  const fullTree = buildHierarchy(projects, workspaces, [...sesiones.values()]);
+  const workspaceGroup = (projectKey:string,historical=false) => groupKey('workspaces',projectKey,historical?'historical':'active');
+  const sessionGroup = (workspaceKey:string,archived=false) => groupKey('sessions',workspaceKey,archived?'archived':'active');
+  const inventory:Inventory[]=[{key:groupKey('projects'),ids:fullTree.map(p=>p.key),placement:'end'}];
+  for(const p of fullTree){
+    for(const historical of [false,true])inventory.push({key:workspaceGroup(p.key,historical),ids:p.workspaces.filter(w=>historical?(!w.available&&!w.sessions.length):(w.available||w.sessions.length>0)).map(w=>w.key),placement:'end'});
+    for(const w of p.workspaces){
+      inventory.push({key:sessionGroup(w.key),ids:w.sessions.map(s=>s.clave),placement:'start'});
+      inventory.push({key:sessionGroup(w.key,true),ids:w.archived.map(s=>s.clave),placement:'start'});
+    }
+  }
+  const order=useManualOrder(host.id,inventory);
+  const orderEnabled=order.ready&&!order.error&&!order.retrying&&!query.trim()&&!selecting&&!batchRunning&&!archivesOpen;
+  const scrollRef=useRef<ScrollView>(null);
+  const [mobileDragActive,setMobileDragActive]=useState(false);
+  const scrollMetrics=useRef<ScrollMetrics>({offset:0,contentHeight:0,viewportHeight:0});
+  const visibleTree = buildHierarchy(
     projects,
     workspaces,
-    sortSessions([...sesiones.values()]),
-    alcance === "workspace" ? { serverId: host.id, workspaceId } : undefined,
+    displayedSessions,
+    alcance === "project"
+      ? { serverId: host.id, projectId: currentWorkspace?.projectId || "" }
+      : undefined,
     query,
   );
+  const tree=orderItems(visibleTree,order.groups[groupKey('projects')],p=>p.key);
+  const activeTree = orderItems(buildHierarchy(
+    projects, workspaces, displayedSessions.filter(item => !item.archivedAt),
+    alcance === "project" ? { serverId: host.id, projectId: currentWorkspace?.projectId || "" } : undefined,
+    query,
+  ), order.groups[groupKey('projects')], project => project.key);
+  const archivedGroups = tree.flatMap(p => p.workspaces.filter(w => w.archived.length).map(w => ({ project: p, workspace: w })));
+  const activeSubagents = groupSubagents(activeTree.flatMap(p => p.workspaces.flatMap(w => w.sessions)));
+  const archivedSubagents = groupSubagents(archivedGroups.flatMap(({workspace}) => workspace.archived));
+  const scopedSessions = tree.flatMap(p => p.workspaces.flatMap(w => archivesOpen ? w.archived : w.sessions));
+  const selectionRows = [...new Map([...retainedTargets, ...scopedSessions].map(s => [s.clave, s])).values()];
+  const selectedSessions = selectedInScope(selectionRows, selectedKeys);
+  const archiveSelection = archiveTargets(selectedSessions);
+  const deletableSelection = canDeleteSelection(selectedSessions, host.id);
+  // Select all follows the active or archived view, including folded active groups.
+  const candidates = scopedSessions.filter(s => !busy[s.clave] && recuperando !== s.clave && hosts.some(h => h.serverId === s.serverId && h.status === "online"));
+  const allSelected = candidates.length > 0 && candidates.every(s => selectedKeys.has(s.clave));
+  const toggleSelection = (s: Sesion) => {
+    if (batchLock.current || busy[s.clave] || recuperando === s.clave) return;
+    setBatchProgress(null);
+    setSelectedKeys(previous => {
+      const next = new Set(previous);
+      if (next.has(s.clave)) next.delete(s.clave); else next.add(s.clave);
+      return next;
+    });
+  };
+  const runBatch = async (targets: readonly Sesion[], action: "archive") => {
+    if (batchLock.current || !targets.length) return;
+    batchLock.current = true;
+    setBatchRunning(true);
+    setRetainedTargets([...targets]);
+    // Expose progress for archive operations in the toolbar.
+    setRevealed(null);
+    setWorkspaceMenu(null);
+    try {
+      const result = await executeBatch(targets, s => operate(s, action), setBatchProgress);
+      setSelectedKeys(previous => {
+        const next = new Set(previous);
+        for (const key of result.succeeded) next.delete(key);
+        return next;
+      });
+      setRetainedTargets(targets.filter(s => result.failed.includes(s.clave)));
+    } finally {
+      batchLock.current = false;
+      setBatchRunning(false);
+    }
+  };
+
+
+  const shortcutRoot=useRef<View>(null);
+  const shortcutSessions=(archivesOpen
+    ? archivedGroups.flatMap(({workspace:w})=>orderItems(w.archived.filter(s=>!archivedSubagents.attached.has(s.clave)),order.groups[sessionGroup(w.key,true)],s=>s.clave,"start"))
+    : activeTree.flatMap(p=>sectionIsCollapsed(values.collapsed,"project:"+p.key,query)?[]:
+      orderItems(p.workspaces.filter(w=>w.available||w.sessions.length>0),order.groups[workspaceGroup(p.key)],w=>w.key).flatMap(w=>
+        sectionIsCollapsed(values.collapsed,"workspace:"+w.key,query)?[]:
+        orderItems(w.sessions.filter(s=>!activeSubagents.attached.has(s.clave)),order.groups[sessionGroup(w.key)],s=>s.clave,"start"))))
+    .slice(0,9);
+  const shortcutNumbers=new Map(shortcutSessions.map((session,index)=>[session.clave,index+1]));
+  const shortcut=useSessionShortcuts(shortcutRoot,layout.platform==="web"&&!intent&&!manage&&!selecting&&!batchRunning,action=>{
+    if(action.kind==="scope"){resetSelection();setAlcance(action.scope);return true;}
+    const session=shortcutSessions[action.index];if(!session||!navigation||busy[session.clave]||recuperando===session.clave)return false;
+    setRevealed(null);void abrir(session);return true;
+  });
 
   const st = useMemo(
     () => ({
@@ -523,7 +681,10 @@ export function SesionesPanel({
         flexDirection: "row" as const,
         alignItems: "center" as const,
         gap: 8,
-        borderRadius: 5,
+        borderRadius: 0,
+        paddingVertical: mobile ? 2 : 1,
+        paddingLeft: 9,
+        paddingRight: 8,
       },
       attention: {
         color: theme.colors.statusDanger,
@@ -558,9 +719,7 @@ export function SesionesPanel({
         flexDirection: "row" as const,
         alignItems: "center" as const,
         gap: 8,
-        paddingVertical: mobile ? 2 : 1,
-        paddingLeft: 9,
-        paddingRight: 8,
+        overflow: "hidden" as const,
         borderRadius: 6,
         borderLeftWidth: 3,
       },
@@ -589,7 +748,7 @@ export function SesionesPanel({
     [theme, layout.compact, mobile],
   );
 
-  const fila = (s: Sesion) => {
+  const fila = (s: Sesion, group:string) => {
     const e = estado(s);
     const c = colorDe(e, theme);
     const nombre = s.title?.trim() || s.id.slice(0, 7);
@@ -598,13 +757,15 @@ export function SesionesPanel({
     const enCurso = recuperando === s.clave;
     const pending = busy[s.clave];
     const fallo = fallos[s.clave];
+    const subagents = (archivada ? archivedSubagents : activeSubagents).children.get(s.clave) ?? [];
     return (
+      <SortableRow shortcutHints={!mobile} shortcutNumber={shortcutNumbers.get(s.clave)} showShortcutHints={shortcut.metaDown} key={s.clave} group={group} id={s.clave} name={nombre} mobile={mobile} theme={theme} status={{label:T.estado[e],color:c,background:tinte(c,"26")}} enabled={Boolean(orderEnabled&&!pending&&!enCurso&&!revealed)}>
       <SwipeableSession
         key={s.clave}
         theme={theme}
         mobile={mobile}
         open={revealed === s.clave}
-        disabled={Boolean(pending) || enCurso}
+        disabled={selecting || batchRunning || Boolean(pending) || enCurso}
         canDelete={s.serverId === host.id}
         archived={archivada}
         name={nombre}
@@ -613,18 +774,16 @@ export function SesionesPanel({
             open ? s.clave : current === s.clave ? null : current,
           )
         }
+        onRename={() => setManage({kind:"session",id:s.id,serverId:s.serverId,name:nombre})}
         onArchive={() => void operate(s, "archive")}
-        onDelete={() => {
-          setFallos(({ [s.clave]: _, ...rest }) => rest);
-          setPendingDelete(s);
-        }}
+        onDelete={() => requestDelete([s])}
       >
         <View
           style={[
             st.fila,
             {
               borderLeftColor: c,
-              backgroundColor: marcada
+              backgroundColor: (selecting ? selectedKeys.has(s.clave) : marcada)
                 ? theme.colors.surface1
                 : tinte(c, archivada ? "00" : "14"),
               opacity: archivada && !enCurso ? 0.6 : 1,
@@ -633,35 +792,43 @@ export function SesionesPanel({
               ? {
                   borderWidth: 1,
                   borderLeftWidth: 3,
-                  borderColor: theme.colors.accent,
-                  borderLeftColor: c,
+                  borderColor: theme.colors.foreground,
+                  borderLeftColor: theme.colors.foreground,
                 }
               : null,
           ]}
         >
           <Pressable
-            accessibilityRole="button"
-            accessibilityLabel={T.abrirSesion(nombre, T.estado[e])}
-            accessibilityHint={mobile ? T.swipeHint : T.desktopHint}
-            accessibilityActions={[
+            accessibilityRole={selecting ? "checkbox" : "button"}
+            accessibilityState={selecting ? { checked: selectedKeys.has(s.clave) } : undefined}
+            accessibilityLabel={selecting ? T.selectSession(nombre) : T.abrirSesion(nombre, T.estado[e])}
+            accessibilityHint={selecting ? T.selectionHint : mobile ? T.swipeHint : T.desktopHint}
+            accessibilityActions={selecting ? [] : [
               { name: "showActions", label: T.showActions },
             ]}
             onAccessibilityAction={(event) => {
-              if (event.nativeEvent.actionName === "showActions")
+              if (!selecting && event.nativeEvent.actionName === "showActions")
                 setRevealed(s.clave);
             }}
-            onLongPress={mobile ? () => setRevealed(s.clave) : undefined}
-            disabled={!navigation || Boolean(pending) || enCurso}
-            onPress={() => void abrir(s)}
+            onLongPress={mobile && !selecting ? () => setRevealed(s.clave) : undefined}
+            disabled={batchRunning || (!selecting && !navigation) || Boolean(pending) || enCurso}
+            onPress={() => selecting ? toggleSelection(s) : void abrir(s)}
             style={({ pressed }) => [
               st.rowAction,
               pressed ? { backgroundColor: theme.colors.surface2 } : null,
             ]}
           >
+            {selecting ? <View style={{ width: 16, height: 16, borderRadius: 3, borderWidth: 1, borderColor: theme.colors.foreground, backgroundColor: selectedKeys.has(s.clave) ? theme.colors.foreground : "transparent", alignItems: "center", justifyContent: "center" }}>
+              {selectedKeys.has(s.clave) ? <Icon name="Check" size={12} color={theme.colors.surface0} /> : null}
+            </View> : null}
             <View style={st.textos}>
-              <Text style={st.titulo} numberOfLines={1}>
-                {nombre}
-              </Text>
+              <View style={{flexDirection:"row",alignItems:"center",minWidth:0,gap:4}}>
+                <Text style={[st.titulo,{flexShrink:1,minWidth:0}]} numberOfLines={1}>{nombre}</Text>
+            <SubagentIcons sessions={subagents} mobile={mobile} theme={theme} selectedKey={abierta}
+              parentKey={s.clave}
+            selectedKeys={selectedKeys} selecting={selecting} disabled={batchRunning || Boolean(pending) || enCurso || !navigation}
+            onOpen={child=>{const session=sesiones.get(child.clave);if(session){if(selecting)toggleSelection(session);else void abrir(session);}}}/>
+              </View>
               {fallo ? (
                 <Text
                   style={[st.detalle, { color: theme.colors.statusDanger }]}
@@ -671,52 +838,58 @@ export function SesionesPanel({
                 </Text>
               ) : null}
             </View>
-            <Text
-              style={[
-                st.pildora,
-                { color: c, backgroundColor: tinte(c, "26") },
-              ]}
-            >
-              {pending === "archive"
-                ? T.archiving
-                : pending === "delete"
-                  ? T.deleting
-                  : enCurso
-                    ? T.recuperando
-                    : T.estado[e]}
-            </Text>
+
+            {isEmptySession(s) ? (
+              <Text
+                accessibilityLabel={T.noMessagesSent}
+                style={[st.pildora, { color: theme.colors.foregroundMuted, borderWidth: 1, borderColor: theme.colors.border, flexShrink: 0 }]}
+              >
+                {T.emptySession}
+              </Text>
+            ) : null}
+            <StatusTag
+              working={e === "trabajando" && !pending && !enCurso}
+              color={c}
+              style={[st.pildora, { color: c, backgroundColor: tinte(c, "26") }]}
+              label={pending === "archive" ? T.archiving : pending === "delete" ? T.deleting : enCurso ? T.recuperando : T.estado[e]}
+            />
+
           </Pressable>
         </View>
       </SwipeableSession>
+      </SortableRow>
     );
   };
 
   const iconButton = (
     label: string,
-    icon: "Plus" | "Search" | "FolderPlus",
+    icon: "Plus" | "Search" | "FolderPlus" | "ListChecks" | "Archive",
     onPress: () => void,
     disabled = false,
   ) => (
     <Pressable
       accessibilityRole="button"
       accessibilityLabel={label}
-      disabled={disabled}
+      disabled={disabled || batchRunning}
       onPress={onPress}
       style={({ pressed }) => [
         st.action,
-        { opacity: disabled ? 0.35 : pressed ? 0.6 : 1 },
+        { opacity: disabled || batchRunning ? 0.35 : pressed ? 0.6 : 1 },
       ]}
     >
-      <Icon name={icon} size={17} color={theme.colors.accent} />
+      <Icon name={icon} size={17} color={theme.colors.foreground} />
     </Pressable>
   );
   const heading = (
     name: string,
     key: string,
     level: number,
-    onAdd?: () => void,
+    onAdd: (() => void) | undefined,
     disabled = false,
+    sortGroup: string,
+    sortId: string,
   ) => (
+    <SortableRow group={sortGroup} id={sortId} name={name} mobile={mobile} theme={theme} enabled={Boolean(orderEnabled)}>
     <View
       style={{
         flexDirection: "row",
@@ -766,67 +939,72 @@ export function SesionesPanel({
             level === 0 ? `New workspace in ${name}` : T.newSessionIn(name),
             "Plus",
             onAdd,
-            disabled,
+            disabled || selecting,
           )
         : null}
     </View>
+    </SortableRow>
   );
   const workspaceNode = (
     w: ReturnType<typeof buildHierarchy<Sesion>>[number]["workspaces"][number],
+    projectKey:string,
+    historical=false,
   ) => {
     const key = `workspace:${w.key}`;
-    const archiveKey = `archived:${w.key}`;
-    const archivesCollapsed =
-      !query.trim() && (values.collapsed[archiveKey] ?? true);
     return (
       <View key={w.key}>
-        {heading(
+        <View style={{flexDirection:"row",alignItems:"center"}}><View style={{flex:1}}>{heading(
           w.title || w.name,
           key,
           1,
           () => setIntent({ kind: "session", workspace: w }),
           !w.available || w.serverId !== host.id,
-        )}
+          workspaceGroup(projectKey,historical),w.key,
+        )}</View><Pressable accessibilityRole="button" accessibilityLabel={`Actions for ${w.title || w.name}`} disabled={selecting || batchRunning || !w.available || w.serverId !== host.id} onPress={()=>setWorkspaceMenu(workspaceMenu===w.key?null:w.key)} style={{padding:8}}><Icon name="MoreHorizontal" size={16} color={theme.colors.foregroundMuted}/></Pressable></View>
+        {workspaceMenu===w.key ? <View accessibilityRole="menu" style={{marginLeft:20,borderWidth:1,borderColor:theme.colors.border,borderRadius:10,padding:4,backgroundColor:theme.colors.surface2}}>{["Rename","Delete"].map((label,i)=><Pressable key={label} accessibilityRole="menuitem" onPress={()=>{setWorkspaceMenu(null);setManage({kind:"workspace",id:w.id,serverId:w.serverId,name:w.title||w.name,deleting:Boolean(i)});}} style={{minHeight:32,paddingHorizontal:10,flexDirection:"row",alignItems:"center",gap:8}}><Icon name={i?"Trash2":"Pencil"} size={16} color={i?theme.colors.statusDanger:theme.colors.foregroundMuted}/><Text style={{fontSize:13,color:i?theme.colors.statusDanger:theme.colors.foreground}}>{label}</Text></Pressable>)}</View>:null}
         {sectionIsCollapsed(values.collapsed, key, query) ? null : (
           <View style={{ marginLeft: 20, gap: mobile ? 4 : 2 }}>
-            {w.sessions.map(fila)}
-            {!w.sessions.length && !w.archived.length ? (
+            {orderItems(w.sessions.filter(s=>!activeSubagents.attached.has(s.clave)),order.groups[sessionGroup(w.key)],s=>s.clave,'start').map(s=>fila(s,sessionGroup(w.key)))}
+            {!w.sessions.length ? (
               <Text style={st.vacio}>{T.ninguna}</Text>
             ) : null}
-            {w.archived.length ? (
-              <>
-                <Pressable
-                  accessibilityRole="button"
-                  accessibilityState={{ expanded: !archivesCollapsed }}
-                  disabled={preferencesDisabled || Boolean(query.trim())}
-                  onPress={() =>
-                    void savePreferences(
-                      setCollapsed(values, archiveKey, !archivesCollapsed),
-                    )
-                  }
-                  style={{ minHeight: 36, justifyContent: "center" }}
-                >
-                  <Text
-                    style={{
-                      fontSize: 11,
-                      color: theme.colors.foregroundMuted,
-                    }}
-                  >
-                    {archivesCollapsed ? "▸" : "▾"} {T.archivadas}
-                  </Text>
-                </Pressable>
-                {archivesCollapsed ? null : w.archived.map(fila)}
-              </>
-            ) : null}
+
           </View>
         )}
       </View>
     );
   };
 
+  const batchToolbar = (selecting ? <BatchToolbar theme={theme} count={selectedSessions.length} archiveCount={archiveSelection.length} allSelected={allSelected} hasCandidates={candidates.length > 0} canDelete={deletableSelection} running={batchRunning} progress={batchProgress}
+        failures={retainedTargets.filter(s => selectedKeys.has(s.clave) && fallos[s.clave]).map(s => ({ key: s.clave, name: s.title?.trim() || s.id, error: fallos[s.clave] }))}
+        onSelectAll={() => { if (!batchLock.current) { setRetainedTargets([]); setSelectedKeys(new Set(candidates.map(s => s.clave))); setBatchProgress(null); } }}
+        onClear={resetSelection}
+        onArchive={() => void runBatch(archiveSelection, "archive")}
+        onDelete={() => requestDelete(selectedSessions)}
+        onExit={() => { if (!batchLock.current) { resetSelection(); setSelecting(false); } }}
+      /> : null);
+  const closeArchives = () => {
+    if (batchLock.current) return;
+    resetSelection();
+    setSelecting(false);
+    setArchivesOpen(false);
+    setRevealed(null);
+  };
+
   return (
-    <>
+    <View ref={shortcutRoot} style={{flex:1}} testID="sessions-shortcut-root">
+    {!archivesOpen ? <OrderSaveNotice theme={theme} error={order.error} retrying={order.retrying} saving={order.saving} onRetry={order.retry} /> : null}
+    <SubagentOverlay theme={theme}>
+    <DragProvider mobile={mobile} onScrollLockChange={setMobileDragActive} orders={order.groups} scrollRef={scrollRef} metrics={scrollMetrics} onMove={order.move} onStart={()=>{setRevealed(null);setWorkspaceMenu(null);}}>
+      {!archivesOpen ? batchToolbar : null}
       <ScrollView
+        ref={scrollRef}
+        {...(mobile ? {scrollEnabled: !mobileDragActive} : {})}
+        removeClippedSubviews={false}
+        scrollEventThrottle={16}
+        onScroll={event=>{scrollMetrics.current.offset=event.nativeEvent.contentOffset.y;}}
+        onContentSizeChange={(_,height)=>{scrollMetrics.current.contentHeight=height;}}
+        onLayout={event=>{scrollMetrics.current.viewportHeight=event.nativeEvent.layout.height;}}
         style={st.root}
         contentContainerStyle={st.content}
         keyboardShouldPersistTaps="handled"
@@ -854,9 +1032,23 @@ export function SesionesPanel({
               if (currentProject)
                 setIntent({ kind: "workspace", project: currentProject });
             },
-            !currentProject,
+            !currentProject || selecting,
           )}
+          {iconButton(T.archivadas, "Archive", () => {
+            resetSelection();
+            setSelecting(false);
+            setRevealed(null);
+            setWorkspaceMenu(null);
+            setArchivesOpen(true);
+          })}
+          {iconButton(T.bulkSelect, "ListChecks", () => {
+            resetSelection();
+            setSelecting(value => !value);
+            setRevealed(null);
+            setWorkspaceMenu(null);
+          }, Boolean(recuperando))}
           {iconButton("Search", "Search", () => {
+            resetSelection();
             setSearchOpen((open) => !open);
             setQuery("");
           })}
@@ -866,7 +1058,7 @@ export function SesionesPanel({
           accessibilityLabel={T.newSessionIn(
             currentWorkspace?.name || T.esteWorkspace,
           )}
-          disabled={!currentWorkspace}
+          disabled={!currentWorkspace || selecting || batchRunning}
           onPress={() => {
             if (currentWorkspace)
               setIntent({ kind: "session", workspace: currentWorkspace });
@@ -879,8 +1071,8 @@ export function SesionesPanel({
             opacity: !currentWorkspace ? 0.35 : pressed ? 0.6 : 1,
           })}
         >
-          <Icon name="Plus" color={theme.colors.accent} size={16} />
-          <Text style={{ color: theme.colors.accent, fontSize: 12 }}>
+          <Icon name="Plus" color={theme.colors.foreground} size={16} />
+          <Text style={{ color: theme.colors.foreground, fontSize: 12 }}>
             {T.newSession}
           </Text>
         </Pressable>
@@ -898,7 +1090,7 @@ export function SesionesPanel({
         <View style={st.selector}>
           {(
             [
-              ["workspace", T.esteWorkspace],
+              ["project", T.esteProject],
               ["todos", T.todos],
             ] as const
           ).map(([valor, texto]) => {
@@ -908,14 +1100,21 @@ export function SesionesPanel({
                 key={valor}
                 accessibilityRole="button"
                 accessibilityState={{ selected: activa }}
-                onPress={() => setAlcance(valor)}
-                style={[st.opcion, activa ? st.opcionActiva : null]}
+                disabled={batchRunning}
+                onPress={() => { resetSelection(); setAlcance(valor); }}
+                style={[st.opcion, !mobile ? {flexDirection:"row" as const,justifyContent:"center" as const,gap:4,paddingHorizontal:4} : null, activa ? st.opcionActiva : null]}
               >
                 <Text
-                  style={[st.opcionTexto, activa ? st.opcionTextoActiva : null]}
+                  numberOfLines={1}
+                  style={[st.opcionTexto, {flexShrink:1}, activa ? st.opcionTextoActiva : null]}
                 >
                   {texto}
                 </Text>
+                {!mobile ? <Text accessibilityElementsHidden={!shortcut.metaDown}
+                  accessibilityLabel={shortcut.metaDown ? (valor==="project" ? "Command Option minus" : "Command Option plus") : undefined}
+                  style={{width:32,fontSize:9,color:theme.colors.foregroundMuted,opacity:shortcut.metaDown?1:0,textAlign:"center"}}>
+                  {valor==="project"?"⌘⌥−":"⌘⌥+"}
+                </Text> : null}
               </Pressable>
             );
           })}
@@ -925,7 +1124,8 @@ export function SesionesPanel({
             <TextInput
               style={st.search}
               value={query}
-              onChangeText={setQuery}
+              editable={!batchRunning}
+              onChangeText={value => { resetSelection(); setQuery(value); }}
               placeholder="Search projects, workspaces or sessions"
               accessibilityLabel={T.search}
               placeholderTextColor={theme.colors.foregroundMuted}
@@ -937,7 +1137,8 @@ export function SesionesPanel({
               <Pressable
                 accessibilityRole="button"
                 accessibilityLabel={T.clearSearch}
-                onPress={() => setQuery("")}
+                disabled={batchRunning}
+                onPress={() => { resetSelection(); setQuery(""); }}
                 style={st.action}
               >
                 <Text
@@ -968,12 +1169,13 @@ export function SesionesPanel({
                 paddingHorizontal: 6,
               }}
             >
-              <Text style={{ color: theme.colors.accent }}>
+              <Text style={{ color: theme.colors.foreground }}>
                 {T.retryPreferences}
               </Text>
             </Pressable>
           </View>
         ) : null}
+        {shortcut.conflict?<Text style={[st.vacio,{color:theme.colors.statusWarning}]}>Remove Paseo’s built-in “Jump to workspace” shortcut in Settings → Keyboard shortcuts to use ⌘1–9 here.</Text>:null}
         {panelSync === "error" || (panelSync && panelSync.failed.length > 0) ? (
           <Text style={[st.vacio, { color: theme.colors.statusDanger }]}>
             {T.errorSincronizacion}
@@ -992,7 +1194,7 @@ export function SesionesPanel({
               </Text>
             </Pressable>
           ))}
-        {tree.map((project) => (
+        {activeTree.map((project) => (
           <View key={project.key}>
             {heading(
               `${hosts.length > 1 ? (hosts.find((h) => h.serverId === project.serverId)?.label || project.serverId) + " · " : ""}${project.projectCustomName || project.projectDisplayName}`,
@@ -1000,6 +1202,7 @@ export function SesionesPanel({
               0,
               () => setIntent({ kind: "workspace", project }),
               !project.available || project.serverId !== host.id,
+              groupKey('projects'),project.key,
             )}
             {sectionIsCollapsed(
               values.collapsed,
@@ -1007,60 +1210,13 @@ export function SesionesPanel({
               query,
             ) ? null : (
               <>
-                {project.workspaces
-                  .filter((w) => w.available || w.sessions.length > 0)
-                  .map(workspaceNode)}
-                {project.workspaces.some(
-                  (w) => !w.available && !w.sessions.length,
-                ) ? (
-                  <View style={{ marginLeft: 10 }}>
-                    <Pressable
-                      accessibilityRole="button"
-                      accessibilityState={{
-                        expanded:
-                          Boolean(query.trim()) ||
-                          values.collapsed[`historical:${project.key}`] ===
-                            false,
-                      }}
-                      disabled={preferencesDisabled || Boolean(query.trim())}
-                      onPress={() =>
-                        void savePreferences(
-                          setCollapsed(
-                            values,
-                            `historical:${project.key}`,
-                            values.collapsed[`historical:${project.key}`] ===
-                              false,
-                          ),
-                        )
-                      }
-                      style={{ minHeight: 44, justifyContent: "center" }}
-                    >
-                      <Text
-                        style={{
-                          fontSize: 12,
-                          color: theme.colors.foregroundMuted,
-                        }}
-                      >
-                        {query.trim() ||
-                        values.collapsed[`historical:${project.key}`] === false
-                          ? "▾"
-                          : "▸"}{" "}
-                        Archived workspaces
-                      </Text>
-                    </Pressable>
-                    {query.trim() ||
-                    values.collapsed[`historical:${project.key}`] === false
-                      ? project.workspaces
-                          .filter((w) => !w.available && !w.sessions.length)
-                          .map(workspaceNode)
-                      : null}
-                  </View>
-                ) : null}
+                {orderItems(project.workspaces.filter(w=>w.available||w.sessions.length>0),order.groups[workspaceGroup(project.key)],w=>w.key).map(w=>workspaceNode(w,project.key))}
+
               </>
             )}
           </View>
         ))}
-        {!tree.length ? (
+        {!activeTree.length ? (
           <Text style={st.vacio}>
             {query.trim()
               ? T.noMatches
@@ -1075,84 +1231,48 @@ export function SesionesPanel({
           </Text>
         ) : null}
       </ScrollView>
+      <Modal title={T.archivadas} open={archivesOpen} onOpenChange={open => { if (!open) closeArchives(); }}>
+        <Modal.Content>
+        <SubagentOverlay theme={theme} inSheet>
+          {archivesOpen ? <OrderSaveNotice theme={theme} error={order.error} retrying={order.retrying} saving={order.saving} onRetry={order.retry} /> : null}
+          <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "flex-end" }}>
+            {iconButton(T.bulkSelect, "ListChecks", () => { resetSelection(); setSelecting(value => !value); setRevealed(null); }, Boolean(recuperando))}
+          </View>
+          {archivesOpen ? batchToolbar : null}
+          {archivesOpen ? <UndoDeleteToast inline count={deletion.pending.length} errors={deletion.errors}
+            theme={theme} onUndo={deferredDelete.undo} onClearErrors={deferredDelete.clearErrors} /> : null}
+          <View>
+            {archivesOpen ? archivedGroups.map(({ project, workspace: w }) => (
+              <View key={w.key} style={{ gap: mobile ? 4 : 2, paddingBottom: 10 }}>
+                <Text numberOfLines={1} style={{ color: theme.colors.foregroundMuted, fontSize: 12, paddingVertical: 8 }}>
+                  {`${hosts.length > 1 ? (hosts.find(h => h.serverId === w.serverId)?.label || w.serverId) + " · " : ""}${project.projectCustomName || project.projectDisplayName} / ${w.title || w.name}`}
+                </Text>
+                {orderItems(w.archived.filter(s=>!archivedSubagents.attached.has(s.clave)), order.groups[sessionGroup(w.key, true)], item => item.clave, "start").map(item => fila(item, sessionGroup(w.key, true)))}
+              </View>
+            )) : null}
+            {!archivedGroups.length ? <Text style={st.vacio}>{T.noArchived}</Text> : null}
+          </View>
+        </SubagentOverlay>
+        </Modal.Content>
+      </Modal>
       {intent ? (
         <CreationDialog
           theme={theme}
-          navigation={navigation}
+          navigation={sharedNavigation}
           intent={intent}
           ownerServerId={host.id}
           onClose={() => setIntent(null)}
           onCreated={() => setRefresh((n) => n + 1)}
         />
       ) : null}
-      <Modal
-        title={T.confirmDelete}
-        open={pendingDelete !== null}
-        onOpenChange={(open) => {
-          if (!open && (!pendingDelete || !busy[pendingDelete.clave]))
-            setPendingDelete(null);
-        }}
-      >
-        <Modal.Content>
-          <Text
-            style={{ color: theme.colors.foreground, fontSize: 15 }}
-            numberOfLines={3}
-          >
-            {pendingDelete?.title || pendingDelete?.id}
-          </Text>
-          <Text style={{ color: theme.colors.foregroundMuted }}>
-            {T.deleteWarning}
-          </Text>
-          {pendingDelete && fallos[pendingDelete.clave] ? (
-            <Text
-              accessibilityRole="alert"
-              style={{ color: theme.colors.statusDanger }}
-            >
-              {fallos[pendingDelete.clave]}
-            </Text>
-          ) : null}
-          <View
-            style={{
-              flexDirection: "row",
-              justifyContent: "flex-end",
-              gap: 12,
-            }}
-          >
-            <Pressable
-              accessibilityRole="button"
-              disabled={Boolean(pendingDelete && busy[pendingDelete.clave])}
-              onPress={() => setPendingDelete(null)}
-              style={{
-                minHeight: 44,
-                paddingHorizontal: 12,
-                justifyContent: "center",
-              }}
-            >
-              <Text style={{ color: theme.colors.foregroundMuted }}>
-                {T.cancel}
-              </Text>
-            </Pressable>
-            <Pressable
-              accessibilityRole="button"
-              disabled={!pendingDelete || Boolean(busy[pendingDelete.clave])}
-              onPress={() => {
-                if (pendingDelete) void operate(pendingDelete, "delete");
-              }}
-              style={{
-                minHeight: 44,
-                paddingHorizontal: 12,
-                justifyContent: "center",
-              }}
-            >
-              <Text style={{ color: theme.colors.statusDanger }}>
-                {pendingDelete && busy[pendingDelete.clave]
-                  ? T.deleting
-                  : T.delete}
-              </Text>
-            </Pressable>
-          </View>
-        </Modal.Content>
-      </Modal>
-    </>
+      {manage ? <ManageDialog key={`${manage.kind}:${manage.id}:${manage.deleting}`} target={manage} theme={theme} onClose={()=>setManage(null)} onDone={()=>setRefresh(n=>n+1)}/> : null}
+      {!archivesOpen && !intent && !manage ? <ApprovalToast theme={theme} navigation={sharedNavigation}
+        onlineHosts={hosts.filter(h=>h.status==="online").map(h=>h.serverId)} root={shortcutRoot}
+        bottom={deletion.pending.length || deletion.errors.length ? 84 : 12} /> : null}
+      {!archivesOpen ? <UndoDeleteToast count={deletion.pending.length} errors={deletion.errors}
+        theme={theme} onUndo={deferredDelete.undo} onClearErrors={deferredDelete.clearErrors} /> : null}
+    </DragProvider>
+    </SubagentOverlay>
+    </View>
   );
 }

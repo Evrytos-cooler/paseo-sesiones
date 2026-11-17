@@ -206,3 +206,24 @@ test("missing project metadata uses exact cwd instead of matching undefined proj
     "s",
   );
 });
+test('project scope includes sibling workspaces and their sessions, excluding other projects and hosts', () => {
+  const otherProject = { ...projects[0], projectId: 'other', projectDisplayName: 'Other', projectRootPath: '/other' };
+  const remoteProject = { ...projects[0], serverId: 'remote' };
+  const allProjects = [...projects, otherProject, remoteProject];
+  const allWorkspaces = [...workspaces, { ...workspaces[0], id: 'other-w', projectId: 'other' }, { ...workspaces[0], serverId: 'remote' }];
+  const allSessions = [...sessions, { ...sessions[0], id: 'sibling', workspaceId: 'blank' }, { ...sessions[0], id: 'outside', workspaceId: 'other-w' }, { ...sessions[0], serverId: 'remote' }];
+  const tree = buildHierarchy(allProjects, allWorkspaces, allSessions, { serverId: 'h', projectId: 'p' });
+  assert.equal(tree.length, 1);
+  assert.equal(tree[0].serverId, 'h');
+  assert.equal(tree[0].projectId, 'p');
+  assert.deepEqual(tree[0].workspaces.map(w => w.id), ['w', 'blank']);
+  assert.deepEqual(tree[0].workspaces.flatMap(w => w.sessions.map(s => s.id)), ['s', 'sibling']);
+  assert.equal(tree[0].workspaces[0].archived.length, 1);
+  assert.equal(buildHierarchy(allProjects, allWorkspaces, allSessions, { serverId: 'h', projectId: '' }).length, 0);
+});
+test('project scope retains empty projects and searches across sibling workspaces', () => {
+  assert.equal(buildHierarchy(projects, workspaces, sessions, { serverId: 'h', projectId: 'empty' })[0].projectId, 'empty');
+  const tree = buildHierarchy(projects, workspaces, sessions, { serverId: 'h', projectId: 'p' }, 'blank');
+  assert.equal(tree.length, 1);
+  assert.deepEqual(tree[0].workspaces.map(w => w.id), ['blank']);
+});

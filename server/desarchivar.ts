@@ -1,3 +1,4 @@
+import { renameSession } from "../shared/session-actions";
 import { execFile } from "node:child_process";
 import { existsSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
@@ -213,4 +214,13 @@ export async function eliminarAgente(input: RpcInput<typeof deleteSession>) {
     reiniciarSiDesconectado(daemon);
     return { ok: false, error: error instanceof Error ? error.message : String(error) };
   }
+}
+
+export async function renombrarAgente(input: RpcInput<typeof renameSession>) {
+ try {
+ const daemon = await conPlazo(conectar(), 20000);
+ if (daemon.getLastServerInfoMessage()?.serverId !== input.serverId) throw new Error("Open Sessions on the session's own host to rename it.");
+ await ejecutar(PASEO, ["agent", "update", input.agentId, "--name", input.name, "--home", HOME_PASEO], {timeout: 30000, shell: WINDOWS});
+ return {ok:true};
+ } catch(error) { return {ok:false,error:error instanceof Error ? error.message : String(error)}; }
 }

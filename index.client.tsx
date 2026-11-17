@@ -1,6 +1,8 @@
+import { stopArchiveRetries } from "./client/archive-session-tree";
 import type { PluginClientContext } from "@getpaseo/plugin/client";
 import { SesionesPanel } from "./client/sesiones";
 import { T } from "./client/textos";
+import { sessionDeletes } from "./client/deferred-delete";
 import { configureDefaultPanels } from "./client/default-panels";
 
 export default function contribute(client: PluginClientContext) {
@@ -21,5 +23,6 @@ export default function contribute(client: PluginClientContext) {
       openPanel("sesiones", { location: "explorer" });
     },
   });
-  return configureDefaultPanels(client);
+  const cleanupPanels = configureDefaultPanels(client);
+  return () => { stopArchiveRetries(); sessionDeletes.undo(); cleanupPanels(); };
 }
