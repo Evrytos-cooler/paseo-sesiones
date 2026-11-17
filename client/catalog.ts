@@ -2,6 +2,7 @@ import { getPaseoClient } from '@getpaseo/plugin/client';
 import { useEffect, useMemo, useSyncExternalStore } from 'react';
 import { listAllPages, type ProjectInfo, type WorkspaceInfo } from './hierarchy';
 import { createSharedSource } from './shared-source';
+import { createBootstrapDelivery } from './directory-bootstrap';
 export interface Catalog { projects: ProjectInfo[]; workspaces: WorkspaceInfo[]; error: string | null; loaded: boolean }
 const EMPTY: Catalog = { projects: [], workspaces: [], error: null, loaded: false };
 const sources = new Map<string, { source: ReturnType<typeof createSharedSource<Catalog>>; refresh?: () => void }>();
@@ -47,7 +48,9 @@ export function useCatalog(serverId: string, active: boolean, refresh: number): 
           const result = await getPaseoClient(serverId).workspaces.list({ subscribe: {}, filter: { includeBackground: true }, page: { limit: 200 } });
           if (!alive) { void result.subscription.release().catch(() => {}); return; }
           owned = result.subscription;
-          release = result.subscription.subscribe({ snapshot: () => schedule(), update: () => schedule() });
+          const bootstrap = createBootstrapDelivery(result, (_page, initial) => { if (!initial) schedule(); });
+          release = result.subscription.subscribe({ snapshot: bootstrap.snapshot, update: () => schedule() });
+          bootstrap.finish();
         } catch (error) { if (alive) { entry.source.update(old => ({ ...old, error: String(error) })); } }
       };
       void connect(); void reload(); // Metadata does not wait for the observation handshake.
