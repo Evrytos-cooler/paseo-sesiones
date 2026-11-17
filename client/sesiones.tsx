@@ -44,6 +44,7 @@ import { useWorkspaceDefaults } from "./use-workspace-defaults";
 import { createSharedSource } from "./shared-source";
 import { createBootstrapDelivery } from "./directory-bootstrap";
 import { SectionToggle } from "./section-toggle";
+import { TruncatedTitle } from "./truncated-title";
 import { hierarchyAppearance } from "./hierarchy-appearance";
 
 // Sesiones agrupadas por workspace; el estado permanece en cada fila.
@@ -842,7 +843,7 @@ export function SesionesPanel({
             </View> : null}
             <View style={st.textos}>
               <View style={{flexDirection:"row",alignItems:"center",minWidth:0,gap:4}}>
-                <Text style={[st.titulo,{flexShrink:1,minWidth:0}]} numberOfLines={mobile ? 2 : 1}>{nombre}</Text>
+                <TruncatedTitle name={nombre} testID="sessions-session-title" style={[st.titulo,{flexShrink:1,minWidth:0}]} />
             <SubagentIcons sessions={subagents} mobile={mobile} theme={theme} selectedKey={abierta}
               parentKey={s.clave}
             selectedKeys={selectedKeys} selecting={selecting} disabled={batchRunning || Boolean(pending) || enCurso || !navigation}
@@ -1040,8 +1041,9 @@ export function SesionesPanel({
         ListHeaderComponent={<View>
 
         <View style={{ flexDirection: "row", alignItems: "center" }}>
-          <Text
-            numberOfLines={1}
+          <TruncatedTitle
+            name={currentWorkspace?.title || currentWorkspace?.name || T.loadingWorkspace}
+            testID="sessions-panel-title"
             style={{
               flex: 1,
               minWidth: 0,
@@ -1049,11 +1051,7 @@ export function SesionesPanel({
               fontSize: 14,
               fontWeight: "600",
             }}
-          >
-            {currentWorkspace?.title ||
-              currentWorkspace?.name ||
-              T.loadingWorkspace}
-          </Text>
+          />
           {iconButton(
             "New workspace in current project",
             "FolderPlus",
@@ -1261,7 +1259,7 @@ export function SesionesPanel({
             theme={theme} onUndo={deferredDelete.undo} onClearErrors={deferredDelete.clearErrors} /> : null}
           {archivesOpen ? <FlatList data={archivedRows} keyExtractor={item => item.key}
             renderItem={({ item }) => "heading" in item
-              ? <Text numberOfLines={mobile ? 2 : 1} style={{ color: theme.colors.foregroundMuted, fontSize: 12, paddingVertical: 8 }}>{item.heading}</Text>
+              ? <TruncatedTitle name={item.heading} testID="sessions-archive-title" style={{ color: theme.colors.foregroundMuted, fontSize: 12, paddingVertical: 8 }} />
               : fila(item.session, item.group)}
             style={{ flex: 1, minHeight: 0 }} keyboardShouldPersistTaps="handled"
             initialNumToRender={20} maxToRenderPerBatch={20} windowSize={11} removeClippedSubviews={false}

@@ -1,5 +1,6 @@
 import { SubagentPulse } from "./subagent-pulse";
 import { T } from "./textos";
+import { TruncatedTitle } from "./truncated-title";
 import { useEffect, useMemo, useRef, useState, type ComponentType } from "react";
 import { ScrollView, Text, View } from "react-native";
 import { Icon } from "@getpaseo/plugin/client/react-native";
@@ -29,7 +30,7 @@ function Avatar({ session, mobile, theme, selected, selecting, disabled, onOpen,
       <SubagentPulse session={session}><ArtworkIcon icon={{svg:avatar.svg}} size={18}/></SubagentPulse>
       {selected?<View style={{position:"absolute",bottom:-1,left:5,right:5,height:2,borderRadius:1,backgroundColor:theme.colors.foreground}}/>:null}
     </View>
-    {full?<View style={{flex:1,minWidth:0}}><Text numberOfLines={1} style={{fontSize:12,color:theme.colors.foreground}}>{name}</Text><Text numberOfLines={1} style={{fontSize:10,color:theme.colors.foregroundMuted}}>{session.archivedAt?"Archived":session.permisos?T.estado.permiso:session.status}</Text></View>:null}
+    {full?<View style={{flex:1,minWidth:0}}><TruncatedTitle name={name} style={{fontSize:12,color:theme.colors.foreground}} /><Text numberOfLines={1} style={{fontSize:10,color:theme.colors.foregroundMuted}}>{session.archivedAt?"Archived":session.permisos?T.estado.permiso:session.status}</Text></View>:null}
   </Pressable>;
 }
 export function SubagentIcons({ sessions, mobile, theme, selectedKey, selectedKeys, selecting, disabled, onOpen, parentKey }: {

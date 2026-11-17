@@ -109,7 +109,7 @@ Remote-host archives retain the in-app compatibility engine: they continue acros
 
 Delete checks the target's state and sends only one destructive request. After an uncertain response it reads state rather than automatically resending deletion. The five-second Undo window remains. Errors retain the actual cause instead of a generic failure message.
 
-Compact web layouts use mobile controls too. Active and archived trees use bounded virtual lists, with wrapped mobile titles and touch-sized actions. Section toggles match the sidebar's trailing hover/touch chevron. Dragging uses a floating preview and placeholder; native long-press arming gives way to scrolling/swiping before activation. Reduce Motion disables preview entry animation.
+Compact web layouts use mobile controls too. Active and archived trees use bounded virtual lists, with single-line ellipsized titles and touch-sized actions. Hovering a title reveals its full name in desktop and compact web layouts. Section toggles match the sidebar's trailing hover/touch chevron. Dragging uses a floating preview and placeholder; native long-press arming gives way to scrolling/swiping before activation. Reduce Motion disables preview entry animation.
 
 ## Development
 
