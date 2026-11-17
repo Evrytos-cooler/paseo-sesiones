@@ -7,6 +7,8 @@ export type Idioma = "en" | "es";
 
 const en = {
   titulo: "Sessions",
+  projectType: "Project",
+  workspaceType: "Workspace",
   bulkSelect: "Select sessions",
   selectAll: "Select all in this view",
   clearSelection: "Clear selection",
@@ -93,6 +95,8 @@ export type Textos = typeof en;
 
 const es: Textos = {
   titulo: "Sesiones",
+  projectType: "Proyecto",
+  workspaceType: "Espacio de trabajo",
   bulkSelect: "Seleccionar sesiones",
   selectAll: "Seleccionar todas en esta vista",
   clearSelection: "Borrar selección",

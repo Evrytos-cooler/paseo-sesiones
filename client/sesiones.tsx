@@ -44,6 +44,7 @@ import { useWorkspaceDefaults } from "./use-workspace-defaults";
 import { createSharedSource } from "./shared-source";
 import { createBootstrapDelivery } from "./directory-bootstrap";
 import { SectionToggle } from "./section-toggle";
+import { hierarchyAppearance } from "./hierarchy-appearance";
 
 // Sesiones agrupadas por workspace; el estado permanece en cada fila.
 
@@ -898,6 +899,7 @@ export function SesionesPanel({
       <Icon name={icon} size={17} color={theme.colors.foreground} />
     </Pressable>
   );
+  const hierarchyStyle = hierarchyAppearance(theme.colors, mobile);
   const heading = (
     name: string,
     key: string,
@@ -912,10 +914,10 @@ export function SesionesPanel({
       style={{
         flexDirection: "row",
         alignItems: "center",
-        marginLeft: level * 10,
+        minWidth: 0,
       }}
     >
-      <SectionToggle name={name} collapsed={sectionIsCollapsed(values.collapsed, key, query)}
+      <SectionToggle name={name} kind={level === 0 ? "project" : "workspace"} typeLabel={level === 0 ? T.projectType : T.workspaceType} collapsed={sectionIsCollapsed(values.collapsed, key, query)}
         disabled={preferencesDisabled || Boolean(query.trim())} mobile={mobile} theme={theme} onToggle={() => alternar(key)} />
       {onAdd
         ? iconButton(
@@ -944,7 +946,7 @@ export function SesionesPanel({
           () => setIntent({ kind: "session", workspace: w }),
           !w.available || w.serverId !== host.id,
           workspaceGroup(projectKey,historical),w.key,
-        )}</View><Pressable accessibilityRole="button" accessibilityLabel={`Actions for ${w.title || w.name}`} disabled={selecting || batchRunning || !w.available || w.serverId !== host.id} onPress={()=>setWorkspaceMenu(workspaceMenu===w.key?null:w.key)} style={{padding:8}}><Icon name="MoreHorizontal" size={16} color={theme.colors.foregroundMuted}/></Pressable></View>
+        )}</View><Pressable accessibilityRole="button" accessibilityLabel={`Actions for ${w.title || w.name}`} disabled={selecting || batchRunning || !w.available || w.serverId !== host.id} onPress={()=>setWorkspaceMenu(workspaceMenu===w.key?null:w.key)} style={{padding:8,minWidth:mobile?44:32,minHeight:mobile?44:32,alignItems:"center",justifyContent:"center"}}><Icon name="MoreHorizontal" size={16} color={theme.colors.foregroundMuted}/></Pressable></View>
         {workspaceMenu===w.key ? <View accessibilityRole="menu" style={{marginLeft:20,borderWidth:1,borderColor:theme.colors.border,borderRadius:10,padding:4,backgroundColor:theme.colors.surface2}}>{["Rename","Delete"].map((label,i)=><Pressable key={label} accessibilityRole="menuitem" onPress={()=>{setWorkspaceMenu(null);setManage({kind:"workspace",id:w.id,serverId:w.serverId,name:w.title||w.name,deleting:Boolean(i)});}} style={{minHeight:32,paddingHorizontal:10,flexDirection:"row",alignItems:"center",gap:8}}><Icon name={i?"Trash2":"Pencil"} size={16} color={i?theme.colors.statusDanger:theme.colors.foregroundMuted}/><Text style={{fontSize:13,color:i?theme.colors.statusDanger:theme.colors.foreground}}>{label}</Text></Pressable>)}</View>:null}
         {headerOnly || sectionIsCollapsed(values.collapsed, key, query) ? null : (
           <View style={{ marginLeft: 20, gap: mobile ? 4 : 2 }}>
@@ -988,12 +990,12 @@ export function SesionesPanel({
   const renderVirtualRow = ({ item }: { item: VisibleRow }) => {
     if (item.kind === "project") {
       const project = item.project;
-      return heading(`${hosts.length > 1 ? (hosts.find(h => h.serverId === project.serverId)?.label || project.serverId) + " · " : ""}${project.projectCustomName || project.projectDisplayName}`,
-        item.key, 0, () => setIntent({ kind: "workspace", project }), !project.available || project.serverId !== host.id, groupKey("projects"), project.key);
+      return <View testID="sessions-project-group" style={hierarchyStyle.project}>{heading(`${hosts.length > 1 ? (hosts.find(h => h.serverId === project.serverId)?.label || project.serverId) + " · " : ""}${project.projectCustomName || project.projectDisplayName}`,
+        item.key, 0, () => setIntent({ kind: "workspace", project }), !project.available || project.serverId !== host.id, groupKey("projects"), project.key)}</View>;
     }
-    if (item.kind === "workspace") return workspaceNode(item.workspace, item.projectKey, false, true);
-    if (item.kind === "session") return <View style={{ marginLeft: mobile ? 12 : 20 }}>{fila(item.session, item.group)}</View>;
-    return <Text style={[st.vacio, { marginLeft: 20 }]}>{T.ninguna}</Text>;
+    if (item.kind === "workspace") return <View testID="sessions-workspace-branch" style={hierarchyStyle.workspace}>{workspaceNode(item.workspace, item.projectKey, false, true)}</View>;
+    if (item.kind === "session") return <View testID="sessions-session-branch" style={hierarchyStyle.session}>{fila(item.session, item.group)}</View>;
+    return <View style={hierarchyStyle.session}><Text style={st.vacio}>{T.ninguna}</Text></View>;
   };
 
   const batchToolbar = (selecting ? <BatchToolbar theme={theme} count={selectedSessions.length} archiveCount={archiveSelection.length} allSelected={allSelected} hasCandidates={candidates.length > 0} canDelete={deletableSelection} running={batchRunning} progress={batchProgress}
