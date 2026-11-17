@@ -101,7 +101,7 @@ New session asks only for the session name, then opens an empty Codex GPT-6.1 So
 
 ## Reliability and mobile behavior
 
-Collapse preferences update immediately and save through a serialized, rebasing queue. Temporary load/save failures retry automatically with capped backoff; pending changes are kept. Invalid documents are not reset automatically. Manual-order saves also retry automatically and share one host store.
+Collapse preferences update immediately and save through a serialized, rebasing queue. Temporary load/save failures retry automatically with capped backoff; pending changes are kept. Invalid documents are not reset automatically. Manual-order saves also retry automatically and share one host store. Workspace provider defaults use the same per-key recovery principle: an already-created workspace opens immediately, while its selected provider is saved in the background without recreating the workspace.
 
 Archive hides the selected session tree immediately. On the plugin's owning host, a persistent daemon-side queue archives independent descendants concurrently (at most four requests per host), waits for descendants before their parent, and retries transient failures after fresh state reads. You can keep using the panel or close the app while the daemon works. Pending jobs resume after a plugin/daemon restart on the first Sessions status or enqueue request. Failed jobs restore remaining active rows and offer Retry. Selecting a parent and its children creates one tree job, not one job per selected child.
 
