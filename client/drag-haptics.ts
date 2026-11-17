@@ -1,9 +1,10 @@
-import { Vibration } from "react-native";
+import { Platform, Vibration } from "react-native";
 
-// Haptic feedback for drag lifecycle events. Vibration is a no-op on hosts
-// without a vibrator (including most browsers), and every call is guarded so
-// a missing native module can never break the gesture itself.
+// Android supports short durations. iOS ignores the duration and vibrates for
+// roughly 400ms, so do not substitute a disruptive buzz for the sidebar's light
+// haptic. Web and unsupported hosts stay quiet; decoration never blocks dragging.
 function pulse(pattern: number): void {
+  if (Platform.OS !== "android") return;
   try {
     Vibration.vibrate(pattern);
   } catch {
