@@ -1,14 +1,13 @@
 import { Pressable } from "./hover-pressable";
 import {
   getPaseoClient,
-  useSettings,
   type PluginWorkspacePanelProps,
 } from "@getpaseo/plugin/client";
 import { Modal, TextInput } from "@getpaseo/plugin/client/react-native";
 import { SettingsSelect } from "@getpaseo/plugin/client/ui";
 import { useEffect, useRef, useState } from "react";
 import { Platform, Text, View } from "react-native";
-import { workspaceDefaults } from "../shared/workspace-defaults";
+import { useWorkspaceDefaults } from "./use-workspace-defaults";
 import {
   createEmptySession,
   createEmptyWorkspace,
@@ -36,7 +35,7 @@ export function CreationDialog({
   onClose,
   onCreated,
 }: Props) {
-  const defaults = useSettings(workspaceDefaults);
+  const defaults = useWorkspaceDefaults(ownerServerId);
   const [name, setName] = useState("");
   const nameRef = useRef("");
   const nativeInput = Platform.OS === "ios" || Platform.OS === "android";
@@ -134,17 +133,9 @@ export function CreationDialog({
           if (alive.current) setCreated(workspace.id);
         }
         const workspaceId = requestWorkspace.current;
-        const next = {
-          ...defaults.values,
-          providers: {
-            ...defaults.values.providers,
-            [identity(serverId, workspaceId)]: provider,
-          },
-        };
-        if (!(await defaults.save(next, defaults.revision)))
-          throw new Error(
-            "Workspace created. Its provider preference could not be saved. Retry to save it; no extra workspace will be created.",
-          );
+        // Save only this key, with optimistic local defaults and automatic rebase/retry.
+        // A temporary preference failure must not strand an already-created workspace.
+        defaults.setProvider(identity(serverId, workspaceId), provider);
         onCreated();
         if (alive.current) {
           onClose();
@@ -277,7 +268,7 @@ export function CreationDialog({
             style={{ minHeight: 44, justifyContent: "center" }}
           >
             <Text style={{ color: theme.colors.statusDanger }}>
-              Reload provider preferences
+              {defaults.invalid ? "Reload provider preferences" : "Provider preferences are retrying automatically. Tap to retry now."}
             </Text>
           </Pressable>
         ) : null}

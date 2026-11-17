@@ -1,6 +1,14 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { dropTarget, scrollStep } from "./drag-controls.ts";
+import {
+  dropTarget,
+  pruneRects,
+  pruneWorkspaceRects,
+  scrollStep,
+  shiftRects,
+  upsertRect,
+  upsertWorkspaceRect,
+} from "./drag-controls.ts";
 test("drop targets use row halves, cancel on own row and reject outside the sibling region", () => {
   const rects = [
     { id: "a", y: 10, height: 34 },
@@ -48,6 +56,54 @@ test("drag preview follows pointer from its grab point and remains inside the vi
     ),
     { x: 0, y: 0 },
   );
+});
+
+test("virtualized row mounts keep hit rectangles current without stale duplicates", () => {
+  const initial = [
+    { id: "a", y: 10, height: 34 },
+    { id: "b", y: 46, height: 34 },
+  ];
+  const mounted = upsertRect(initial, { id: "c", y: 82, height: 34 });
+  assert.deepEqual(mounted.map((row) => row.id), ["a", "b", "c"]);
+  // Re-measuring the same row replaces its rectangle instead of duplicating it.
+  const refreshed = upsertRect(mounted, { id: "b", y: 50, height: 34 });
+  assert.equal(refreshed.filter((row) => row.id === "b").length, 1);
+  assert.equal(refreshed.find((row) => row.id === "b").y, 50);
+  // Unmounted rows are pruned so they can no longer act as drop targets.
+  const pruned = pruneRects(refreshed, new Set(["a", "b"]));
+  assert.deepEqual(pruned.map((row) => row.id), ["a", "b"]);
+});
+
+test("auto scroll shifts every rectangle by the travelled distance", () => {
+  const shifted = shiftRects(
+    [
+      { id: "a", y: 10, height: 34 },
+      { id: "b", y: 46, height: 34 },
+    ],
+    12,
+  );
+  assert.deepEqual(
+    shifted.map((row) => row.y),
+    [-2, 34],
+  );
+});
+
+test("workspace drop rectangles support upsert and prune for virtualized headers", () => {
+  const rect = {
+    id: "target",
+    serverId: "local",
+    workspaceId: "b",
+    x: 20,
+    y: 90,
+    width: 200,
+    height: 44,
+  };
+  const upserted = upsertWorkspaceRect([], rect);
+  assert.equal(upserted.length, 1);
+  const moved = upsertWorkspaceRect(upserted, { ...rect, y: 110 });
+  assert.equal(moved.length, 1);
+  assert.equal(moved[0].y, 110);
+  assert.deepEqual(pruneWorkspaceRects(moved, new Set(["other"])), []);
 });
 
 test('workspace destinations require an actual header hit, same host and another workspace', async () => {

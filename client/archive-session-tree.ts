@@ -1,91 +1,155 @@
-interface ArchiveTreeAgent {
-  id:string;title?:string|null;archivedAt?:string|null;labels?:Readonly<Record<string,string>>;parentAgentId?:string|null;
+// Client-side fallback for hosts the daemon cannot reach (remote servers).
+// The pure engine lives in shared/archive-tree.ts so server and client never
+// drift apart. For the owner host, sesiones.tsx enqueues a server-side job via
+// the sesiones.archive-jobs RPCs instead; this wrapper only runs while the app
+// is open, which is the documented remote-host limitation.
+import {
+  ARCHIVE_CONCURRENCY_PER_HOST,
+  UnsafeArchiveTree,
+  runArchiveTree,
+  treeKey,
+  type ArchiveTreeApi,
+  type ArchiveTreeSignal,
+  type ArchiveTreeSlots,
+} from "../shared/archive-tree.ts";
+
+export { UnsafeArchiveTree } from "../shared/archive-tree.ts";
+export type { ArchiveTreeApi } from "../shared/archive-tree.ts";
+
+interface ArchiveJob {
+  promise: Promise<void>;
+  cancel(): void;
 }
-interface ArchiveTreeApi {
-  agents:{
-    list(options:{includeBackground:boolean;filter:{includeArchived:boolean;includeBackground:boolean};page:{limit:number;cursor?:string}}):Promise<{
-      entries:readonly {agent:ArchiveTreeAgent}[];pageInfo:{hasMore:boolean;nextCursor?:string|null};
-    }>;
-    ref(id:string):{archive():Promise<unknown>};
-  };
-}
-interface ArchiveJob { promise:Promise<void>; cancel():void }
-const slot=Symbol.for('paseo.sesiones.archive-tree-jobs.v2');
-const runtime=globalThis as typeof globalThis & {[slot]?:{families:Map<string,ArchiveJob>;agents:Map<string,Promise<void>>}};
-const jobs=runtime[slot]??(runtime[slot]={families:new Map(),agents:new Map()});
-// Ownership is local to this installation's bundle; shared maps only deduplicate targets.
-const ownedJobs=new Set<ArchiveJob>();
-class UnsafeArchiveTree extends Error {}
-export function stopArchiveRetries():void { for(const job of ownedJobs)job.cancel(); }
-const identity=(host:string,id:string)=>JSON.stringify([host,id]);
-async function directory(api:ArchiveTreeApi):Promise<ArchiveTreeAgent[]> {
-  const all=new Map<string,ArchiveTreeAgent>(),seen=new Set<string>();let cursor:string|undefined;
-  do {
-    const page=await api.agents.list({includeBackground:true,filter:{includeArchived:true,includeBackground:true},page:{limit:200,...(cursor?{cursor}:{})}});
-    for(const {agent} of page.entries)all.set(agent.id,agent);
-    if(!page.pageInfo.hasMore)return [...all.values()];
-    const next=page.pageInfo.nextCursor;if(!next||seen.has(next))throw Error('无法完整读取子 Agent 列表，目标会话尚未归档。');
-    seen.add(next);cursor=next;
-  }while(true);
-}
-function descendants(rootId:string,agents:readonly ArchiveTreeAgent[]):ArchiveTreeAgent[] {
-  const children=new Map<string,ArchiveTreeAgent[]>();
-  for(const agent of agents){
-    const parent=agent.labels!==undefined?agent.labels['paseo.parent-agent-id']?.trim():agent.parentAgentId;
-    if(parent){const list=children.get(parent)||[];list.push(agent);children.set(parent,list);}
+
+class ClientAbortController {
+  private aborted = false;
+  private readonly waiters = new Set<() => void>();
+  readonly signal: ArchiveTreeSignal;
+  constructor() {
+    const self = this;
+    this.signal = {
+      get aborted() { return self.aborted; },
+      throwIfAborted() {
+        if (self.aborted) throw new UnsafeArchiveTree("插件已停止，归档重试已停止。");
+      },
+    };
   }
-  const visited=new Set([rootId]),queue=[{id:rootId,depth:0}],result:{agent:ArchiveTreeAgent;depth:number}[]=[];
-  for(let i=0;i<queue.length;i++)for(const child of children.get(queue[i].id)||[]){
-    if(visited.has(child.id))throw new UnsafeArchiveTree('子 Agent 父子关系异常，目标会话尚未归档。');
-    visited.add(child.id);const depth=queue[i].depth+1;queue.push({id:child.id,depth});result.push({agent:child,depth});
+  cancel(): void {
+    if (this.aborted) return;
+    this.aborted = true;
+    for (const wake of this.waiters) wake();
+    this.waiters.clear();
   }
-  return result.sort((a,b)=>b.depth-a.depth).map(item=>item.agent);
+  /** Rejects immediately on cancel instead of waiting out the backoff. */
+  sleep(ms: number): Promise<void> {
+    if (this.aborted) return Promise.reject(new UnsafeArchiveTree("插件已停止，归档重试已停止。"));
+    return new Promise<void>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.waiters.delete(wake);
+        this.aborted ? reject(new UnsafeArchiveTree("插件已停止，归档重试已停止。")) : resolve();
+      }, ms);
+      const wake = () => {
+        clearTimeout(timer);
+        reject(new UnsafeArchiveTree("插件已停止，归档重试已停止。"));
+      };
+      this.waiters.add(wake);
+    });
+  }
 }
-function archiveOne(host:string,id:string,api:ArchiveTreeApi,check:()=>void):Promise<void> {
-  const key=identity(host,id),existing=jobs.agents.get(key);if(existing)return existing;
-  const work=Promise.resolve().then(async()=>{check();await api.agents.ref(id).archive();}).finally(()=>{if(jobs.agents.get(key)===work)jobs.agents.delete(key);});
-  jobs.agents.set(key,work);return work;
-}
-/** Continues across panel unmounts. Retry SDK handles are borrowed afresh after reconnect. */
-export function archiveSessionTree(host:string,rootId:string,source:ArchiveTreeApi|(()=>ArchiveTreeApi)):Promise<void> {
-  const key=identity(host,rootId),existing=jobs.families.get(key);if(existing)return existing.promise;
-  let stopped=false,wake:(()=>void)|undefined;
-  const check=()=>{if(stopped)throw new UnsafeArchiveTree('插件已停止，归档重试已停止。');};
-  const wait=(ms:number)=>new Promise<void>(resolve=>{
-    const timer=setTimeout(()=>{wake=undefined;resolve();},ms);
-    wake=()=>{clearTimeout(timer);wake=undefined;resolve();};
-  });
-  const job:ArchiveJob={promise:Promise.resolve(),cancel(){stopped=true;wake?.();}};
-  const work=Promise.resolve().then(async()=>{
-    let failures=0;
-    while(true){
-      check();
-      try{
-        const api=typeof source==='function'?source():source;
-        const initial=await directory(api);check();
-        if(!initial.some(agent=>agent.id===rootId))throw new UnsafeArchiveTree('目标会话已不可用，未执行归档。');
-        for(const child of descendants(rootId,initial)){
-          check();if(child.archivedAt)continue;
-          await archiveOne(host,child.id,api,check);check();
-        }
-        // Re-read persisted state, including children created while earlier archives ran.
-        const latest=await directory(api);check();
-        if(descendants(rootId,latest).some(agent=>!agent.archivedAt))throw Error('子 Agent 列表发生变化。');
-        const target=latest.find(agent=>agent.id===rootId);
-        if(!target)throw new UnsafeArchiveTree('目标会话已不可用，未执行归档。');
-        if(!target.archivedAt)await archiveOne(host,rootId,api,check);
-        return;
-      }catch(error){
-        check();
-        // Cycles/missing targets cannot be safely fixed by sending more archive requests.
-        if(error instanceof UnsafeArchiveTree)throw error;
-        // No attempt limit: recover automatically after transient failures, capped at 30s.
-        await wait(Math.min(30000,1000*2**Math.min(failures++,5)));
-      }
+
+class ClientSlotPool implements ArchiveTreeSlots {
+  private active = new Map<string, number>();
+  private waiters = new Map<string, Array<() => void>>();
+  private readonly inflight = new Map<string, Promise<unknown>>();
+
+  async run<T>(host: string, work: () => Promise<T>): Promise<T> {
+    await this.acquire(host);
+    try {
+      return await work();
+    } finally {
+      this.release(host);
     }
-  }).finally(()=>{
+  }
+
+  // Dedupe only collapses identical in-flight requests; run() owns the slot,
+  // otherwise four children would deadlock acquiring a slot twice each.
+  dedupe<T>(host: string, id: string, work: () => Promise<T>): Promise<T> {
+    const key = treeKey(host, id);
+    const existing = this.inflight.get(key) as Promise<T> | undefined;
+    if (existing) return existing;
+    const current = Promise.resolve()
+      .then(work)
+      .finally(() => {
+        if (this.inflight.get(key) === current) this.inflight.delete(key);
+      });
+    this.inflight.set(key, current);
+    return current;
+  }
+
+  private async acquire(host: string): Promise<void> {
+    while ((this.active.get(host) ?? 0) >= ARCHIVE_CONCURRENCY_PER_HOST) {
+      await new Promise<void>((resolve) => {
+        const queue = this.waiters.get(host) || [];
+        queue.push(resolve);
+        this.waiters.set(host, queue);
+      });
+    }
+    this.active.set(host, (this.active.get(host) ?? 0) + 1);
+  }
+
+  private release(host: string): void {
+    const count = (this.active.get(host) ?? 1) - 1;
+    if (count <= 0) this.active.delete(host);
+    else this.active.set(host, count);
+    this.waiters.get(host)?.shift()?.();
+  }
+}
+
+// Survives panel unmounts and HMR within one app session; shared maps only dedupe targets.
+const slot = Symbol.for("paseo.sesiones.archive-tree-jobs.v3");
+const runtime = globalThis as typeof globalThis & {
+  [slot]?: { families: Map<string, ArchiveJob>; slots: ClientSlotPool };
+};
+const state = runtime[slot] ?? (runtime[slot] = { families: new Map(), slots: new ClientSlotPool() });
+const ownedJobs = new Set<ArchiveJob>();
+
+export function stopArchiveRetries(): void {
+  for (const job of ownedJobs) job.cancel();
+}
+
+/**
+ * In-app whole-tree archive (remote-host fallback). Continues across panel
+ * unmounts; SDK handles are re-acquired through `source` after every reconnect.
+ */
+export function archiveSessionTree(
+  host: string,
+  rootId: string,
+  source: ArchiveTreeApi | (() => ArchiveTreeApi),
+): Promise<void> {
+  const key = treeKey(host, rootId);
+  const existing = state.families.get(key);
+  if (existing) return existing.promise;
+
+  const controller = new ClientAbortController();
+  const job: ArchiveJob = {
+    promise: Promise.resolve(),
+    cancel() {
+      controller.cancel();
+    },
+  };
+  const work = runArchiveTree({
+    host,
+    rootId,
+    apiFactory: () => (typeof source === "function" ? source() : source),
+    signal: controller.signal,
+    slots: state.slots,
+    sleep: (ms) => controller.sleep(ms),
+  }).finally(() => {
     ownedJobs.delete(job);
-    if(jobs.families.get(key)===job)jobs.families.delete(key);
+    if (state.families.get(key) === job) state.families.delete(key);
   });
-  job.promise=work;ownedJobs.add(job);jobs.families.set(key,job);return work;
+  job.promise = work;
+  ownedJobs.add(job);
+  state.families.set(key, job);
+  return work;
 }

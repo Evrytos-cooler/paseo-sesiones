@@ -39,7 +39,7 @@ Collapsed subagent strips prioritize running/initializing children, keep other u
 
 ## Interaction reliability
 
-Plugin buttons, selection outlines (all four sides), checkboxes and drop indicators use the theme foreground instead of its accent color. Semantic status colors and subagent artwork remain unchanged.
+Plugin buttons, selection outlines (all four sides) and checkboxes use the theme foreground. Active drag handles and drop indicators use the sidebar-style accent, floating preview and dashed source placeholder. Semantic status colors and subagent artwork remain unchanged.
 
 Approval submission no longer treats the SDK send promise as acceptance: it checks fresh pending-permission snapshots for up to 15 seconds before completing. A request that remains pending keeps its toast with a clear unconfirmed-delivery message and a manual retry; it is never resent automatically. Request comparisons ignore JSON object property ordering while preserving actual content-change checks.
 
@@ -47,12 +47,12 @@ Mobile long-press sorting locks native/manual scrolling as soon as the drag star
 
 ## Archive descendants
 
-Sessions archive actions (single or batch) first archive all descendants from deepest to shallowest, await each result, and archive the selected target last. The live directory includes background workspaces and already-archived intermediates, so their remaining active descendants are included. Unrelated or detached sessions are excluded. Calls are scoped to the target host, and duplicate in-flight requests are coalesced.
+Sessions archive actions immediately hide the selected session and its descendants. On the owning host, a persistent daemon-side queue archives independent descendants concurrently within each depth layer, at most four requests per host across all trees, and archives parents only after their descendants settle successfully. Selecting a parent and its children enqueues one tree job. The directory includes background workspaces and archived intermediates. Host ownership is checked, unrelated sessions are excluded, and duplicate in-flight requests are coalesced. A failed job restores remaining active rows and provides Retry.
 
-If archiving or reading the directory fails, Sessions retries automatically after 1, 2, 4, 8, 16 and then at most 30 seconds between attempts, without an attempt limit. Each attempt reads current state, skips archived children and includes newly created descendants; the target stays active until they are all archived. Temporary disconnects recover using the current host connection. Switching panels does not stop the task. Closing the app or unloading the plugin stops client-side retries. Invalid parent cycles or a missing target stop safely with an error.
+Transient archive/read failures retry after 1, 2, 4, 8, 16 and then at most 30 seconds, without an attempt limit. Each attempt reads fresh state and skips completed work. On the owning host, closing the app does not stop work while its daemon is running; jobs are persisted before enqueue acknowledgement and resume after plugin/daemon restart on the first Sessions status or enqueue request. Remote-host archives use the compatibility engine and stop if the app closes. Cycles or a missing target fail safely. Archive does not delete TASK files or worktrees.
 
 Use the archive action inside Sessions for this ordering. The public plugin lifecycle only provides an after-archive notification, so the native app's archive action cannot be intercepted before it archives the target. The earlier after-archive cascade has been removed. This feature does not change parent/child restore behavior.
 
 ## Sorting save recovery
 
-Order-save errors show a pinned notice above the scrolling session list, with a touch-sized Retry button. The archive dialog offers the same action. A manual retry reads the latest revision before replaying pending local moves, merges unrelated remote groups, serializes reads/writes and coalesces repeated retries. Progress stays visible until completion; failed reads or saves keep the notice and pending operations available for another retry.
+Collapse preferences respond immediately and save through a shared host operation queue, rebasing on the latest revision instead of discarding rapid clicks or overwriting other groups. Temporary preference and order failures retry automatically with capped backoff; invalid preferences are never reset automatically. Order-save errors keep a pinned notice and touch-sized manual Retry in the list and archive dialog. Pending moves survive panel changes, and retries merge remote groups and serialize reads/writes.

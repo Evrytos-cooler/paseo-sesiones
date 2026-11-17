@@ -1,6 +1,8 @@
+import { useEffect, useRef } from "react";
 import { Animated, Text, View } from "react-native";
 import { Icon } from "@getpaseo/plugin/client/react-native";
 import type { PluginWorkspacePanelProps } from "@getpaseo/plugin/client";
+import { useReducedMotion } from "./reduced-motion";
 export interface PreviewStatus {
   label: string;
   color: string;
@@ -16,12 +18,32 @@ export function DragPreview({
   info,
   size,
   position,
+  highlight = false,
 }: {
   info: PreviewInfo;
   size: { width: number; height: number };
   position: Animated.ValueXY;
+  highlight?: boolean;
 }) {
   const { theme, status, name, kind } = info;
+  const reducedMotion = useReducedMotion();
+  const enter = useRef(new Animated.Value(reducedMotion ? 1 : 0)).current;
+  useEffect(() => {
+    if (reducedMotion) {
+      enter.setValue(1);
+      return;
+    }
+    enter.setValue(0);
+    const animation = Animated.spring(enter, {
+      toValue: 1,
+      useNativeDriver: true,
+      stiffness: 420,
+      damping: 26,
+      mass: 0.8,
+    });
+    animation.start();
+    return () => animation.stop();
+  }, [enter, reducedMotion]);
   return (
     <View
       pointerEvents="none"
@@ -45,29 +67,40 @@ export function DragPreview({
           top: 0,
           width: size.width,
           height: size.height,
-          transform: position.getTranslateTransform(),
-          borderRadius: 8,
-          borderWidth: 1,
-          borderColor: theme.colors.foreground,
-          borderLeftWidth: status ? 3 : 1,
-          borderLeftColor: status?.color || theme.colors.foreground,
+          transform: [
+            ...position.getTranslateTransform(),
+            {
+              scale: enter.interpolate({
+                inputRange: [0, 1],
+                outputRange: reducedMotion ? [1, 1] : [0.96, 1.02],
+              }),
+            },
+          ],
+          opacity: enter.interpolate({
+            inputRange: [0, 1],
+            outputRange: [0.6, 0.98],
+          }),
+          borderRadius: 10,
+          borderWidth: highlight ? 2 : 1,
+          borderColor: highlight ? theme.colors.accent : theme.colors.foreground,
+          borderLeftWidth: status ? 3 : highlight ? 2 : 1,
+          borderLeftColor: status?.color || (highlight ? theme.colors.accent : theme.colors.foreground),
           backgroundColor: theme.colors.surface1,
           flexDirection: "row",
           alignItems: "center",
-          paddingHorizontal: 6,
+          paddingHorizontal: 8,
           gap: 7,
           shadowColor: "#000000",
-          shadowOpacity: 0.2,
-          shadowRadius: 10,
-          shadowOffset: { width: 0, height: 4 },
-          elevation: 8,
-          opacity: 0.97,
+          shadowOpacity: 0.28,
+          shadowRadius: 16,
+          shadowOffset: { width: 0, height: 6 },
+          elevation: 12,
         }}
       >
         <Icon
           name="GripVertical"
           size={14}
-          color={theme.colors.foregroundMuted}
+          color={highlight ? theme.colors.accent : theme.colors.foregroundMuted}
         />
         {kind !== "session" ? (
           <Icon name="Folder" size={14} color={theme.colors.foregroundMuted} />

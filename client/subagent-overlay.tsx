@@ -32,7 +32,7 @@ export function SubagentOverlay({theme,inSheet=false,children}:{theme:PluginWork
  const api=useMemo(()=>({owner:popup?.owner??null,show,update,close}),[popup?.owner,show,update,close]);
  const outside=(event:{nativeEvent:{pageX?:number;pageY?:number}})=>{if(!popup)return;const x=(event.nativeEvent.pageX??NaN)-frame.current.x,y=(event.nativeEvent.pageY??NaN)-frame.current.y,b=popup.bounds,a=popup.anchor;const within=(r:Bounds)=>x>=r.x&&x<=r.x+r.width&&y>=r.y&&y<=r.y+r.height;if(Number.isFinite(x)&&Number.isFinite(y)&&!within(b)&&!within(a))close();};
  return <Context.Provider value={api}><View ref={root} collapsable={false} testID="subagent-overlay-root" onPointerDown={outside} onTouchStart={outside}
-  style={inSheet?{position:"relative"}:{position:"relative",flex:1}}>
+  style={inSheet?{position:"relative",flex:1,minHeight:0}:{position:"relative",flex:1,minHeight:0}}>
   {children}
   {popup?<View testID="subagent-popover" style={{position:"absolute",left:popup.bounds.x,top:popup.bounds.y,width:popup.bounds.width,maxHeight:popup.bounds.height,zIndex:100,overflow:"hidden",paddingVertical:4,borderRadius:10,borderWidth:1,borderColor:theme.colors.border,backgroundColor:theme.colors.surface2}}>{popup.content}</View>:null}
  </View></Context.Provider>;

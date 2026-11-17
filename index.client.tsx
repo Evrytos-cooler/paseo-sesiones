@@ -1,6 +1,11 @@
 import { stopArchiveRetries } from "./client/archive-session-tree";
 import type { PluginClientContext } from "@getpaseo/plugin/client";
-import { SesionesPanel } from "./client/sesiones";
+import { SesionesPanel, stopAgentSources } from "./client/sesiones";
+import { stopCatalogSources } from "./client/catalog";
+import { stopOrderStores } from "./client/use-manual-order";
+import { stopPreferenceStores } from "./client/use-preferences";
+import { stopArchivePolling } from "./client/use-archive-jobs";
+import { stopWorkspaceDefaultStores } from "./client/use-workspace-defaults";
 import { T } from "./client/textos";
 import { sessionDeletes } from "./client/deferred-delete";
 import { configureDefaultPanels } from "./client/default-panels";
@@ -24,5 +29,5 @@ export default function contribute(client: PluginClientContext) {
     },
   });
   const cleanupPanels = configureDefaultPanels(client);
-  return () => { stopArchiveRetries(); sessionDeletes.undo(); cleanupPanels(); };
+  return () => { stopArchiveRetries(); sessionDeletes.undo(); cleanupPanels(); stopArchivePolling(); stopAgentSources(); stopCatalogSources(); stopOrderStores(); stopPreferenceStores(); stopWorkspaceDefaultStores(); };
 }

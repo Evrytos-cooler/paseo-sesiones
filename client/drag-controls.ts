@@ -4,6 +4,32 @@ export interface DragRect {
   y: number;
   height: number;
 }
+
+// Virtualized lists mount and unmount rows while a drag is in flight. These
+// helpers keep the measured hit rectangles in sync with the currently rendered
+// rows without re-measuring every row on every pointer move.
+export function upsertRect(
+  rects: readonly DragRect[],
+  rect: DragRect,
+): DragRect[] {
+  const next = rects.filter((entry) => entry.id !== rect.id);
+  next.push(rect);
+  return next.sort((a, b) => a.y - b.y);
+}
+
+export function pruneRects(
+  rects: readonly DragRect[],
+  liveIds: ReadonlySet<string>,
+): DragRect[] {
+  return rects.filter((entry) => liveIds.has(entry.id));
+}
+
+export function shiftRects<T extends DragRect>(
+  rects: readonly T[],
+  delta: number,
+): T[] {
+  return rects.map((row) => ({ ...row, y: row.y - delta }));
+}
 export function dropTarget(
   rects: readonly DragRect[],
   source: string,
@@ -66,4 +92,20 @@ export interface WorkspaceAddress { serverId: string; workspaceId: string; cwd?:
 export interface WorkspaceDropRect extends WorkspaceAddress { id: string; x: number; y: number; width: number; height: number; }
 export function workspaceDropTarget(rects: readonly WorkspaceDropRect[], source: WorkspaceAddress, x: number, y: number): WorkspaceDropRect | null {
   return rects.find(row => row.serverId === source.serverId && row.workspaceId !== source.workspaceId && (!row.cwd || !source.cwd || row.cwd.replace(/[\\/]+$/, "") === source.cwd.replace(/[\\/]+$/, "")) && x >= row.x && x <= row.x + row.width && y >= row.y && y <= row.y + row.height) ?? null;
+}
+
+export function upsertWorkspaceRect(
+  rects: readonly WorkspaceDropRect[],
+  rect: WorkspaceDropRect,
+): WorkspaceDropRect[] {
+  const next = rects.filter((entry) => entry.id !== rect.id);
+  next.push(rect);
+  return next;
+}
+
+export function pruneWorkspaceRects(
+  rects: readonly WorkspaceDropRect[],
+  liveIds: ReadonlySet<string>,
+): WorkspaceDropRect[] {
+  return rects.filter((entry) => liveIds.has(entry.id));
 }

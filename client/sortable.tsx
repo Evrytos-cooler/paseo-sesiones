@@ -9,7 +9,7 @@ import {
   type ReactNode,
   type RefObject,
 } from "react";
-import { Animated, PanResponder, ScrollView, Text, View } from "react-native";
+import { Animated, PanResponder, Text, View } from "react-native";
 import { Icon } from "@getpaseo/plugin/client/react-native";
 import type { PluginWorkspacePanelProps } from "@getpaseo/plugin/client";
 import type { Edge, OrderGroups } from "./manual-order";
@@ -26,9 +26,36 @@ import {
   scrollStep,
   previewPosition,
   type DragRect,
+  pruneRects,
+  pruneWorkspaceRects,
+  shiftRects,
+  upsertRect,
+  upsertWorkspaceRect,
 } from "./drag-controls";
+import {
+  DRAG_ARM_DELAY_MS,
+  decideDragMove,
+  isStationary,
+} from "./drag-gesture";
+import {
+  dragArmFeedback,
+  dragCancelFeedback,
+  dragDropFeedback,
+} from "./drag-haptics";
 import { useDragCursor, useReorderKeyboard } from "./web";
+
 export interface TransferIntent { key: string; serverId: string; sourceWorkspaceId: string; targetWorkspaceId: string; }
+
+/**
+ * Structural scroll port. A ScrollView ref satisfies it, and host lists such
+ * as FlatList can pass a small adapter instead of exposing their internal
+ * scroll node.
+ */
+export interface DragScrollPort {
+  scrollTo(options: { y: number; animated?: boolean }): void;
+  setNativeProps?(props: Record<string, unknown>): void;
+}
+
 interface Item {
   group: string;
   id: string;
@@ -53,7 +80,7 @@ export interface ScrollMetrics {
 interface Controller {
   drag: Drag | null;
   register(item: Item): () => void;
-  begin(group: string, id: string, x: number, y: number): void;
+  begin(group: string, id: string, x: number, y: number): boolean;
   move(x: number, y: number): void;
   end(cancel?: boolean): void;
   step(group: string, id: string, direction: -1 | 1): void;
@@ -77,7 +104,7 @@ export function DragProvider({
   onMove(group: string, id: string, target: string, edge: Edge): void;
   onTransfer?(intent: TransferIntent): void;
   onStart(): void;
-  scrollRef: RefObject<ScrollView | null>;
+  scrollRef: RefObject<DragScrollPort | null>;
   metrics: RefObject<ScrollMetrics>;
 }) {
   const [drag, setDrag] = useState<Drag | null>(null);
@@ -94,12 +121,12 @@ export function DragProvider({
   } | null>(null);
   const active = useRef<Drag | null>(null),
     items = useRef(new Map<string, Item>()),
-    rects = useRef<DragRect[]>([]);
+    rects = useRef<DragRect[]>([]),
+    workspaceRects = useRef<WorkspaceDropRect[]>([]);
   const viewport = useRef<View>(null),
     bounds = useRef({ left: 0, top: 0, width: 0, height: 0 }),
     pointer = useRef({ x: 0, y: 0 });
   const timer = useRef<ReturnType<typeof setInterval> | null>(null);
-  const workspaceRects = useRef<WorkspaceDropRect[]>([]);
   const version = useRef(0),
     callbacks = useRef({ onMove, onTransfer, onStart, orders, onScrollLockChange });
   callbacks.current = { onMove, onTransfer, onStart, orders, onScrollLockChange };
@@ -112,11 +139,17 @@ export function DragProvider({
     scrollRef.current?.setNativeProps?.({scrollEnabled:!locked});
     callbacks.current.onScrollLockChange?.(locked);
   },[mobile,scrollRef]);
+
   const end = useCallback((cancel = false) => {
+    const d = active.current;
+    if (!d) {
+      if (timer.current) clearInterval(timer.current);
+      timer.current = null;
+      return;
+    }
     version.current++;
     if (timer.current) clearInterval(timer.current);
     timer.current = null;
-    const d = active.current;
     active.current = null;
     rects.current = [];
     workspaceRects.current = [];
@@ -124,15 +157,25 @@ export function DragProvider({
     setPreview(null);
     setDrag(null);
     setScrollLocked(false);
-    if (cancel || !d) return;
+    if (cancel) {
+      if (mobile) dragCancelFeedback();
+      return;
+    }
     if (d.workspaceTarget && d.source) {
       const target = items.current.get(d.workspaceTarget);
       const destination = target?.enabled ? target.getPlacement().destination : undefined;
-      if (destination && destination.serverId === d.source.serverId && destination.workspaceId !== d.source.workspaceId)
+      if (destination && destination.serverId === d.source.serverId && destination.workspaceId !== d.source.workspaceId) {
         callbacks.current.onTransfer?.({ key: d.id, serverId: d.source.serverId, sourceWorkspaceId: d.source.workspaceId, targetWorkspaceId: destination.workspaceId });
-    } else if (d.target && items.current.has(itemKey(d.group, d.target)))
+        if (mobile) dragDropFeedback();
+        return;
+      }
+    }
+    if (d.target && items.current.has(itemKey(d.group, d.target))) {
       callbacks.current.onMove(d.group, d.id, d.target, d.edge);
-  }, [setScrollLocked]);
+      if (mobile) dragDropFeedback();
+    }
+  }, [mobile, setScrollLocked]);
+
   const move = useCallback(
     (x: number, y: number) => {
       pointer.current = { x, y };
@@ -161,20 +204,39 @@ export function DragProvider({
     },
     [position],
   );
+
+  // Measure one registered row during an active drag. Shared by the initial
+  // begin sweep and by rows that mount later through list virtualization.
+  const measureItem = useCallback((key: string, item: Item, token: number) => {
+    const d = active.current;
+    if (!d) return;
+    item.ref.current?.measureInWindow((left, top, width, height) => {
+      if (version.current !== token || !active.current || height <= 0) return;
+      if (item.group === d.group && item.enabled) {
+        rects.current = upsertRect(rects.current, { id: item.id, y: top, height });
+      }
+      const dest = item.getPlacement().destination;
+      if (dest && d.source && dest.serverId === d.source.serverId && dest.workspaceId !== d.source.workspaceId) {
+        workspaceRects.current = upsertWorkspaceRect(workspaceRects.current, { id: key, ...dest, x: left, y: top, width, height });
+      }
+      move(pointer.current.x, pointer.current.y);
+    });
+  }, [move]);
+
   const begin = useCallback(
-    (group: string, id: string, x: number, y: number) => {
+    (group: string, id: string, x: number, y: number): boolean => {
       end(true);
       const siblings = [...items.current.values()].filter(
         (item) => item.group === group && item.enabled,
       );
       const source = siblings.find(item => item.id === id);
-      if (!source) return;
+      if (!source) return false;
       const placement = source.getPlacement().source;
       const destinations = placement ? [...items.current.values()].filter(item => {
         const dest = item.getPlacement().destination;
         return item.enabled && dest && dest.serverId === placement.serverId && dest.workspaceId !== placement.workspaceId;
       }) : [];
-      if (siblings.length < 2 && !destinations.length) return;
+      if (siblings.length < 2 && !destinations.length) return false;
       const token = ++version.current;
       active.current = { group, id, source: placement, workspaceTarget: null, target: null, edge: "before" };
       pointer.current = { x, y };
@@ -210,19 +272,15 @@ export function DragProvider({
       for (const item of siblings)
         item.ref.current?.measureInWindow((left, top, width, height) => {
           if (version.current !== token || height <= 0) return;
-          rects.current.push({ id: item.id, y: top, height });
+          rects.current = upsertRect(rects.current, { id: item.id, y: top, height });
           if (item.id === id) {
             sourceFrame = { left, top, width, height };
             showPreview();
           }
           move(pointer.current.x, pointer.current.y);
         });
-      for (const item of destinations) item.ref.current?.measureInWindow((left, top, width, height) => {
-        if (version.current !== token || height <= 0) return;
-        const dest = item.getPlacement().destination;
-        if (dest) workspaceRects.current.push({ id: itemKey(item.group, item.id), ...dest, x: left, y: top, width, height });
-        move(pointer.current.x, pointer.current.y);
-      });
+      for (const item of destinations)
+        measureItem(itemKey(item.group, item.id), item, token);
       timer.current = setInterval(() => {
         if (!active.current || !bounds.current.height) return;
         const m = metrics.current;
@@ -236,31 +294,52 @@ export function DragProvider({
         if (next === m.offset) return;
         const delta = next - m.offset;
         m.offset = next;
-        rects.current = rects.current.map((row) => ({
-          ...row,
-          y: row.y - delta,
-        }));
-        workspaceRects.current = workspaceRects.current.map(row => ({ ...row, y: row.y - delta }));
+        // Shift immediately for responsive hit testing, then re-measure so
+        // drift and newly virtualized rows are corrected on the next frame.
+        rects.current = shiftRects(rects.current, delta);
+        workspaceRects.current = shiftRects(workspaceRects.current, delta);
         scrollRef.current?.scrollTo({ y: next, animated: false });
+        const remeasureToken = version.current;
+        setTimeout(() => {
+          if (remeasureToken !== version.current || !active.current) return;
+          for (const [key, item] of items.current)
+            measureItem(key, item, remeasureToken);
+        }, 0);
         move(pointer.current.x, pointer.current.y);
       }, 40);
+      return true;
     },
-    [end, move, metrics, scrollRef, position, setScrollLocked],
+    [end, move, metrics, scrollRef, position, setScrollLocked, measureItem],
   );
   const register = useCallback(
     (item: Item) => {
       const key = itemKey(item.group, item.id);
       items.current.set(key, item);
+      const d = active.current;
+      // A virtualized row can mount after begin(); measure it straight away so
+      // scrolled-into-view rows remain valid drop targets.
+      if (d && item.enabled) {
+        const token = version.current;
+        measureItem(key, item, token);
+      }
       return () => {
         items.current.delete(key);
-        if (
-          active.current?.group === item.group &&
-          active.current.id === item.id
-        )
+        const live = new Set(items.current.keys());
+        rects.current = pruneRects(rects.current, new Set([...items.current.values()].filter(row => row.group === active.current?.group && row.enabled).map(row => row.id)));
+        workspaceRects.current = pruneWorkspaceRects(workspaceRects.current, live);
+        const current = active.current;
+        if (current?.group === item.group && current.id === item.id) {
           end(true);
+          return;
+        }
+        if (current && (current.target === item.id || current.workspaceTarget === key)) {
+          active.current = { ...current, target: null, workspaceTarget: null };
+          setDrag(active.current);
+          move(pointer.current.x, pointer.current.y);
+        }
       };
     },
-    [end],
+    [end, measureItem, move],
   );
   const step = useCallback((group: string, id: string, direction: -1 | 1) => {
     const visible = new Set(
@@ -283,12 +362,15 @@ export function DragProvider({
   }, []);
   const orderSignature = JSON.stringify(orders);
   useEffect(() => {
-    end(true);
+    // Background order refreshes must not cancel a gesture the user is still
+    // holding; stale drag state is already reset on every explicit end().
+    if (!active.current) end(true);
   }, [orderSignature, end]);
   useEffect(
     () => () => {
       version.current++;
       if (timer.current) clearInterval(timer.current);
+      timer.current = null;
       active.current = null;
       setScrollLocked(false);
     },
@@ -296,10 +378,10 @@ export function DragProvider({
   );
   return (
     <Context.Provider value={{ drag, register, begin, move, end, step }}>
-      <View ref={viewport} collapsable={false} style={{ flex: 1 }}>
+      <View ref={viewport} collapsable={false} style={{ flex: 1, minHeight: 0, minWidth: 0 }}>
         {children}
         {drag && preview ? (
-          <DragPreview info={preview.info} size={preview} position={position} />
+          <DragPreview info={preview.info} size={preview} position={position} highlight={Boolean(drag.workspaceTarget)} />
         ) : null}
       </View>
     </Context.Provider>
@@ -363,8 +445,9 @@ export function SortableRow({
   };
   const delay = useRef<ReturnType<typeof setTimeout> | null>(null),
     armed = useRef(false),
-    startY = useRef(0),
-    startX = useRef(0);
+    [armActive, setArmActive] = useState(false),
+    startPoint = useRef({ x: 0, y: 0 }),
+    currentPoint = useRef({ x: 0, y: 0 });
   const clear = () => {
     if (delay.current) clearTimeout(delay.current);
     delay.current = null;
@@ -402,21 +485,60 @@ export function SortableRow({
         onPanResponderGrant: (event) => {
           clear();
           armed.current = false;
-          startY.current = event.nativeEvent.pageY;
-          startX.current = event.nativeEvent.pageX;
-          if (!latest.current.mobile) handle.current?.focus();
-          const begin = () => {
-            const p = latest.current;
-            if (!p.enabled) return;
-            armed.current = true;
-            p.controller?.begin(p.group, p.id, startX.current, startY.current);
+          setArmActive(false);
+          if ((event.nativeEvent.touches?.length ?? 1) > 1) return;
+          const touch = event.nativeEvent.touches?.[0];
+          startPoint.current = {
+            x: touch?.pageX ?? event.nativeEvent.pageX,
+            y: touch?.pageY ?? event.nativeEvent.pageY,
           };
-          if (latest.current.mobile) delay.current = setTimeout(begin, 350);
-          else begin();
+          currentPoint.current = { ...startPoint.current };
+          if (!latest.current.mobile) {
+            handle.current?.focus();
+            const p = latest.current;
+            if (p.enabled && p.controller?.begin(p.group, p.id, currentPoint.current.x, currentPoint.current.y))
+              armed.current = true;
+            return;
+          }
+          // Mobile: long-press arming mirrors the sidebar gesture rules. The
+          // row only claims the drag after the finger stays still; vertical
+          // scrolls and horizontal swipes keep their ownership.
+          delay.current = setTimeout(() => {
+            delay.current = null;
+            const p = latest.current;
+            if (
+              !p.enabled ||
+              armed.current ||
+              !isStationary(startPoint.current, currentPoint.current)
+            )
+              return;
+            if (p.controller?.begin(p.group, p.id, currentPoint.current.x, currentPoint.current.y)) {
+              armed.current = true;
+              setArmActive(true);
+              dragArmFeedback();
+            }
+          }, DRAG_ARM_DELAY_MS);
         },
-        onPanResponderMove: (_, gesture) => {
+        onPanResponderMove: (event, gesture) => {
+          currentPoint.current = { x: gesture.moveX, y: gesture.moveY };
           if (!armed.current) {
-            if (Math.abs(gesture.dx) > 8 || Math.abs(gesture.dy) > 8) clear();
+            if (!latest.current.mobile) return;
+            const decision = decideDragMove({
+              dragArmed: false,
+              didStartDrag: false,
+              startPoint: startPoint.current,
+              currentPoint: currentPoint.current,
+            });
+            // Any deliberate scroll, swipe or large drift cancels the pending
+            // long press; terminationRequest stays granted to the scroller.
+            if (decision !== "none") clear();
+            return;
+          }
+          if (event.nativeEvent.touches && event.nativeEvent.touches.length > 1) {
+            clear();
+            latest.current.controller?.end(true);
+            armed.current = false;
+            setArmActive(false);
             return;
           }
           latest.current.controller?.move(gesture.moveX, gesture.moveY);
@@ -425,12 +547,14 @@ export function SortableRow({
           clear();
           if (armed.current) latest.current.controller?.end();
           armed.current = false;
+          setArmActive(false);
         },
         onPanResponderTerminationRequest: () => !armed.current,
         onPanResponderTerminate: () => {
           clear();
-          latest.current.controller?.end(true);
+          if (armed.current) latest.current.controller?.end(true);
           armed.current = false;
+          setArmActive(false);
         },
       }),
     [],
@@ -448,6 +572,7 @@ export function SortableRow({
     controller?.drag?.group === group && controller.drag.target === id;
   const edge = controller?.drag?.edge;
   const destinationHighlighted = controller?.drag?.workspaceTarget === JSON.stringify([group, id]);
+  const handleActive = armActive || Boolean(dragging);
   return (
     <View
       ref={row}
@@ -456,7 +581,7 @@ export function SortableRow({
         flexDirection: "row",
         alignItems: "center",
         minWidth: 0,
-        opacity: dragging ? 0.45 : 1,
+        opacity: dragging ? 0.4 : 1,
       }}
     >
       {shortcutHints && !mobile ? <View testID="session-shortcut-number" pointerEvents="none"
@@ -466,7 +591,8 @@ export function SortableRow({
         <Text accessibilityLabel={showShortcutHints && shortcutNumber ? "Command "+shortcutNumber : undefined}
           style={{fontSize:10,fontWeight:"700",color:theme.colors.foreground,opacity:showShortcutHints && shortcutNumber ? 1 : 0}}>{shortcutNumber??""}</Text>
       </View> : null}
-      {destinationHighlighted ? <View pointerEvents="none" testID="workspace-drop-highlight" style={{ position: "absolute", top: 0, bottom: 0, left: 0, right: 0, borderWidth: 2, borderColor: theme.colors.foreground, borderRadius: 6 }} /> : null}
+      {dragging ? <View pointerEvents="none" testID="drag-source-placeholder" style={{ position: "absolute", top: 2, bottom: 2, left: 0, right: 0, borderWidth: 1, borderStyle: "dashed", borderColor: theme.colors.foregroundMuted, borderRadius: 8 }} /> : null}
+      {destinationHighlighted ? <View pointerEvents="none" testID="workspace-drop-highlight" style={{ position: "absolute", top: 0, bottom: 0, left: 0, right: 0, borderWidth: 2, borderColor: theme.colors.accent, borderRadius: 8 }} /> : null}
       <View
         ref={handle}
         {...pan.panHandlers}
@@ -478,7 +604,7 @@ export function SortableRow({
         accessibilityLabel={`Reorder ${name}`}
         accessibilityHint={
           mobile
-            ? "Hold then drag up or down to reorder"
+            ? "Hold still, then drag up or down to reorder"
             : "Drag to reorder, or press Alt+Arrow Up/Down"
         }
         accessibilityActions={[
@@ -492,31 +618,35 @@ export function SortableRow({
             controller?.step(group, id, 1);
         }}
         style={{
-          width: mobile ? 24 : 18,
+          width: mobile ? 44 : 18,
           alignSelf: "stretch",
           minHeight: mobile ? 44 : 28,
           alignItems: "center",
           justifyContent: "center",
-          opacity: enabled ? 0.6 : 0.2,
+          borderRadius: 6,
+          opacity: enabled ? (handleActive ? 1 : 0.6) : 0.2,
+          backgroundColor: handleActive && enabled ? theme.colors.surface2 : "transparent",
         }}
       >
         <Icon
           name="GripVertical"
           size={14}
-          color={theme.colors.foregroundMuted}
+          color={handleActive && enabled ? theme.colors.accent : theme.colors.foregroundMuted}
         />
       </View>
       <View style={{ flex: 1, minWidth: 0 }}>{children}</View>
       {target ? (
         <View
           pointerEvents="none"
+          testID="drop-indicator"
           style={{
             position: "absolute",
-            left: 0,
-            right: 0,
-            height: 2,
-            backgroundColor: theme.colors.foreground,
-            ...(edge === "before" ? { top: 0 } : { bottom: 0 }),
+            left: 6,
+            right: 6,
+            height: 3,
+            borderRadius: 2,
+            backgroundColor: theme.colors.accent,
+            ...(edge === "before" ? { top: -1 } : { bottom: -1 }),
           }}
         />
       ) : null}

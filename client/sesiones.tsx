@@ -1,4 +1,6 @@
-import { archiveSessionTree } from "./archive-session-tree";
+import { useArchiveJobs } from "./use-archive-jobs";
+import { ArchiveNotice } from "./archive-notice";
+import { archiveBatchRoots } from "./archive-batch";
 import { OrderSaveNotice } from "./order-save-notice";
 import type { AgentPermissionRequest } from "@getpaseo/protocol/agent-types";
 import { approvalNotices } from "./approval-notices";
@@ -17,11 +19,10 @@ import {
   type PluginWorkspacePanelProps,
   useHosts,
   useRpc,
-  useSettings,
 } from "@getpaseo/plugin/client";
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
-import { Icon, Modal } from "@getpaseo/plugin/client/react-native";
-import { ScrollView, Text, TextInput, View } from "react-native";
+import { Icon, Modal, FlatList } from "@getpaseo/plugin/client/react-native";
+import { type FlatList as NativeFlatList, Text, TextInput, View } from "react-native";
 import { desarchivar } from "../shared/desarchivar";
 import { T } from "./textos";
 import { buildHierarchy, listAllPages, type WorkspaceInfo } from "./hierarchy";
@@ -33,16 +34,16 @@ import { useManualOrder } from "./use-manual-order";
 import { groupKey, orderItems, type Inventory } from "./manual-order";
 import { DragProvider, SortableRow, type ScrollMetrics } from "./sortable";
 import { StatusTag } from "./status-tag";
-import { archiveTargets, canDeleteSelection, executeBatch, selectedInScope, type BatchProgress } from "./batch-actions";
+import { archiveTargets, canDeleteSelection, selectedInScope, type BatchProgress } from "./batch-actions";
 import { BatchToolbar } from "./batch-controls";
 import { SwipeableSession } from "./swipeable-session";
 import { CreationDialog, type CreationIntent } from "./new-session";
 import { deleteSession } from "../shared/session-actions";
-import {
-  sessionPreferences,
-  setCollapsed,
-  type SessionPreferences,
-} from "../shared/session-preferences";
+import { usePreferences } from "./use-preferences";
+import { useWorkspaceDefaults } from "./use-workspace-defaults";
+import { createSharedSource } from "./shared-source";
+import { createBootstrapDelivery } from "./directory-bootstrap";
+import { SectionToggle } from "./section-toggle";
 
 // Sesiones agrupadas por workspace; el estado permanece en cada fila.
 
@@ -178,6 +179,8 @@ function tinte(color: string, alfa: string): string {
   return /^#[0-9a-f]{6}$/i.test(color) ? `${color}${alfa}` : "transparent";
 }
 
+const agentSources = new Map<string, ReturnType<typeof createSharedSource<Map<string, Sesion>>>>();
+export function stopAgentSources() { agentSources.forEach(source => source.dispose()); agentSources.clear(); }
 // Una suscripción al directorio de agentes por cada host conectado en la app.
 // getPaseoClient reutiliza la conexión de la app: no hace falta el plugin en los otros daemons.
 function useSesionesDeHost(
@@ -185,14 +188,20 @@ function useSesionesDeHost(
   host: string,
   activo: boolean,
 ): Map<string, Sesion> {
-  const [sesiones, setSesiones] = useState<Map<string, Sesion>>(
-    () => new Map(),
-  );
-
+  const source = useMemo(() => {
+    let source = agentSources.get(serverId);
+    if (!source) { source = createSharedSource(new Map<string, Sesion>()); agentSources.set(serverId, source); }
+    return source;
+  }, [serverId]);
+  const sesiones = useSyncExternalStore(source.subscribe, source.getSnapshot, source.getSnapshot);
+  const setSesiones = source.update;
   useEffect(() => {
     if (!activo) return undefined;
+    return source.retain(() => {
     const vida = new AbortController();
     let soltar: (() => void) | undefined;
+    const changes = new Map<string, Sesion | null>();
+    const permissionChanges = new Map<string, Snapshot | null>();
     const cargar = (
       entries: readonly { agent: Snapshot; project?: Lugar }[],
     ) => {
@@ -200,10 +209,13 @@ function useSesionesDeHost(
       for (const { agent, project } of entries)
         if (!agent.internal)
           m.set(agent.id, aSesion(agent, serverId, host, project));
-      approvalNotices.replaceHost(serverId, host, entries.map(entry => entry.agent));
+      for (const [id, session] of changes) { if (session) m.set(id, session); else m.delete(id); }
+      const snapshots = new Map(entries.map(entry => [entry.agent.id, entry.agent]));
+      for (const [id, snapshot] of permissionChanges) { if (snapshot) snapshots.set(id, snapshot); else snapshots.delete(id); }
+      changes.clear(); permissionChanges.clear();
+      approvalNotices.replaceHost(serverId, host, [...snapshots.values()]);
       setSesiones(m);
     };
-    const client = getPaseoClient(serverId);
     const options = {
       includeBackground: true,
       filter: { includeArchived: true, includeBackground: true },
@@ -212,7 +224,7 @@ function useSesionesDeHost(
     let owned: { release(): Promise<void> } | undefined;
     let loading = false,
       again = false;
-    const reload = async () => {
+    const reload = async (first?: { entries: { agent: Snapshot; project?: Lugar }[]; pageInfo: { hasMore: boolean; nextCursor?: string | null } }) => {
       if (vida.signal.aborted) return;
       if (loading) {
         again = true;
@@ -222,13 +234,13 @@ function useSesionesDeHost(
       do {
         again = false;
         try {
-          const entries = await listAllPages((cursor) =>
-            client.agents.list({
-              ...options,
-              page: { limit: 200, ...(cursor ? { cursor } : {}) },
-            }),
-          );
-          if (!vida.signal.aborted && !again) cargar(entries);
+          changes.clear(); permissionChanges.clear();
+          let initial = first; first = undefined;
+          const entries = await listAllPages<{ agent: Snapshot; project?: Lugar }>((cursor) => {
+            if (!cursor && initial) { const page = initial; initial = undefined; return Promise.resolve(page); }
+            return getPaseoClient(serverId).agents.list({ ...options, page: { limit: 200, ...(cursor ? { cursor } : {}) } });
+          });
+          if (!vida.signal.aborted) cargar(entries);
         } catch (error) {
           if (!vida.signal.aborted)
             console.error(`[sesiones] could not load agents of ${host}`, error);
@@ -236,7 +248,8 @@ function useSesionesDeHost(
       } while (again && !vida.signal.aborted);
       loading = false;
     };
-    void client.agents
+    let retrySubscription: ReturnType<typeof setTimeout> | undefined;
+    const connect = () => { void getPaseoClient(serverId).agents
       .list({ ...options, subscribe: {}, page: { limit: 200 } })
       .then((result) => {
         if (vida.signal.aborted) {
@@ -244,14 +257,13 @@ function useSesionesDeHost(
           return;
         }
         owned = result.subscription;
+        const bootstrap = createBootstrapDelivery(result, page => { void reload(page); });
         soltar = result.subscription.subscribe({
-          snapshot: () => {
-            void reload();
-          },
+          snapshot: bootstrap.snapshot,
           update: (message) => {
             if (message.type !== "agent_update") return;
-            if (loading) again = true;
             const u = message.payload;
+            if (loading) permissionChanges.set(u.kind === "upsert" ? u.agent.id : u.agentId, u.kind === "upsert" ? u.agent : null);
             if (u.kind === "upsert") approvalNotices.upsert(serverId, host, u.agent);
             else approvalNotices.remove(serverId, u.agentId);
             setSesiones((prev) => {
@@ -270,31 +282,35 @@ function useSesionesDeHost(
                     ),
                   );
               } else m.delete(u.agentId);
+              if (loading) { const id = u.kind === "upsert" ? u.agent.id : u.agentId; changes.set(id, m.get(id) ?? null); }
               return m;
             });
           },
         });
-        void reload();
+        bootstrap.finish();
       })
       .catch((error) => {
-        if (!vida.signal.aborted)
+        if (!vida.signal.aborted) {
           console.error(`[sesiones] could not subscribe to ${host}`, error);
-      });
+          retrySubscription = setTimeout(connect, 2000);
+        }
+      }); };
+    connect();
+    const poll = setInterval(() => void reload(), 30_000);
     return () => {
+      clearInterval(poll);
+      if (retrySubscription) clearTimeout(retrySubscription);
       vida.abort();
       soltar?.();
       void owned?.release().catch(() => {});
     };
-  }, [serverId, host, activo]);
+    });
+  }, [serverId, host, activo, source]);
 
-  return activo ? sesiones : VACIO;
+  return sesiones;
 }
 
 const VACIO = new Map<string, Sesion>();
-const EMPTY_PREFERENCES: SessionPreferences = {
-  pinned: [],
-  collapsed: { archivadas: true },
-};
 
 function Fuente({
   serverId,
@@ -363,6 +379,8 @@ export function SesionesPanel({
       for (const s of porHost[h.serverId]?.values() ?? []) m.set(s.clave, s);
     return m;
   }, [porHost, hosts]);
+  const allSessions = useMemo(() => [...sesiones.values()], [sesiones]);
+  const archive = useArchiveJobs(host.id, allSessions);
   const caidos = hosts.filter((h) => h.status !== "online");
   const [catalogs, setCatalogs] = useState<Record<string, Catalog>>({});
   const [refresh, setRefresh] = useState(0);
@@ -403,26 +421,14 @@ export function SesionesPanel({
       mounted = false;
     };
   }, [workspaceId, workspaceSignature]);
-  const preferences = useSettings(sessionPreferences);
-  const saving = useRef(false);
+  const preferences = usePreferences(host.id);
+  const providerPreferences = useWorkspaceDefaults(host.id);
   const [query, setQuery] = useState("");
-  const values =
-    preferences.status === "ready" ? preferences.values : EMPTY_PREFERENCES;
-  const preferencesDisabled =
-    preferences.status !== "ready" || preferences.saving;
-  const savePreferences = async (next: SessionPreferences) => {
-    if (preferences.status !== "ready" || preferences.saving || saving.current)
-      return;
-    saving.current = true;
-    try {
-      await preferences.save(next, preferences.revision);
-    } finally {
-      saving.current = false;
-    }
-  };
-  const alternar = (key: string) =>
-    void savePreferences(setCollapsed(values, key, !values.collapsed[key]));
-  const mobile = layout.platform !== "web";
+  const values = preferences.values;
+  const preferencesDisabled = preferences.invalid;
+  const alternar = preferences.toggle;
+  // Mobile browsers report platform=web too. Compact layouts need touch-sized controls.
+  const mobile = layout.platform !== "web" || layout.compact;
   const [manage, setManage] = useState<ManageTarget | null>(null);
   const [workspaceMenu, setWorkspaceMenu] = useState<string | null>(null);
   const [revealed, setRevealed] = useState<string | null>(null);
@@ -495,14 +501,14 @@ export function SesionesPanel({
     }
   };
 
-  const operate = async (s: Sesion, action: "archive" | "delete") => {
+  const operate = async (s: Sesion, action: "archive" | "delete", throwOnError = false) => {
     if (actionLocks.current.has(s.clave) || recuperando === s.clave) return false;
     actionLocks.current.add(s.clave);
     setBusy((prev) => ({ ...prev, [s.clave]: action }));
     setFallos(({ [s.clave]: _, ...rest }) => rest);
     try {
       if (action === "archive")
-        await archiveSessionTree(s.serverId, s.id, () => getPaseoClient(s.serverId));
+        await archive.stage(s);
       else {
         if (s.serverId !== host.id) throw new Error(T.deleteOnHost);
         const result = await deleteRpc({ agentId: s.id, serverId: s.serverId });
@@ -515,6 +521,7 @@ export function SesionesPanel({
         ...prev,
         [s.clave]: e instanceof Error ? e.message : String(e),
       }));
+      if (throwOnError) throw e;
       return false;
     } finally {
       actionLocks.current.delete(s.clave);
@@ -527,7 +534,7 @@ export function SesionesPanel({
     const available = targets.filter(s => !actionLocks.current.has(s.clave) && recuperando !== s.clave);
     if (!available.length) return;
     const accepted = deferredDelete.stage(available, async s => {
-      if (!await operate(s, "delete")) throw new Error(`${s.title || s.id}: deletion failed. Check the session state before retrying.`);
+      if (!await operate(s, "delete", true)) throw new Error(`${s.title || s.id}: another operation is still running.`);
     });
     if (accepted) {
       setRevealed(null);
@@ -536,7 +543,7 @@ export function SesionesPanel({
       setBatchProgress(null);
     }
   };
-  const displayedSessions = [...sesiones.values()].filter(s => !deletion.hidden.has(s.clave));
+  const displayedSessions = allSessions.filter(s => !deletion.hidden.has(s.clave) && !archive.hidden.has(s.clave));
 
   const fullTree = buildHierarchy(projects, workspaces, [...sesiones.values()]);
   const workspaceGroup = (projectKey:string,historical=false) => groupKey('workspaces',projectKey,historical?'historical':'active');
@@ -551,7 +558,11 @@ export function SesionesPanel({
   }
   const order=useManualOrder(host.id,inventory);
   const orderEnabled=order.ready&&!order.error&&!order.retrying&&!query.trim()&&!selecting&&!batchRunning&&!archivesOpen;
-  const scrollRef=useRef<ScrollView>(null);
+  const listRef = useRef<NativeFlatList<VisibleRow>>(null);
+  const scrollRef = useRef({
+    scrollTo: ({ y, animated }: { y: number; animated?: boolean }) => listRef.current?.scrollToOffset({ offset: y, animated }),
+    setNativeProps: (props: Record<string, unknown>) => (listRef.current?.getNativeScrollRef() as unknown as { setNativeProps?(props: Record<string, unknown>): void } | null)?.setNativeProps?.(props),
+  });
   const [mobileDragActive,setMobileDragActive]=useState(false);
   const scrollMetrics=useRef<ScrollMetrics>({offset:0,contentHeight:0,viewportHeight:0});
   const visibleTree = buildHierarchy(
@@ -598,7 +609,14 @@ export function SesionesPanel({
     setRevealed(null);
     setWorkspaceMenu(null);
     try {
-      const result = await executeBatch(targets, s => operate(s, action), setBatchProgress);
+      const result = { succeeded: [] as string[], failed: [] as string[] };
+      const report = () => setBatchProgress({ total: targets.length, completed: result.succeeded.length + result.failed.length, succeeded: result.succeeded.length, failed: result.failed.length });
+      report();
+      // Stage every selected tree immediately. Actual archive concurrency is bounded on the daemon.
+      await Promise.all(archiveBatchRoots(targets, allSessions).map(async ({ root, covered }) => {
+        const ok = await operate(root, action);
+        (ok ? result.succeeded : result.failed).push(...covered); report();
+      }));
       setSelectedKeys(previous => {
         const next = new Set(previous);
         for (const key of result.succeeded) next.delete(key);
@@ -669,8 +687,8 @@ export function SesionesPanel({
         marginTop: 8,
       },
       action: {
-        minWidth: 44,
-        minHeight: 44,
+        minWidth: mobile ? 44 : 28,
+        minHeight: mobile ? 44 : 32,
         alignItems: "center" as const,
         justifyContent: "center" as const,
       },
@@ -823,7 +841,7 @@ export function SesionesPanel({
             </View> : null}
             <View style={st.textos}>
               <View style={{flexDirection:"row",alignItems:"center",minWidth:0,gap:4}}>
-                <Text style={[st.titulo,{flexShrink:1,minWidth:0}]} numberOfLines={1}>{nombre}</Text>
+                <Text style={[st.titulo,{flexShrink:1,minWidth:0}]} numberOfLines={mobile ? 2 : 1}>{nombre}</Text>
             <SubagentIcons sessions={subagents} mobile={mobile} theme={theme} selectedKey={abierta}
               parentKey={s.clave}
             selectedKeys={selectedKeys} selecting={selecting} disabled={batchRunning || Boolean(pending) || enCurso || !navigation}
@@ -897,43 +915,8 @@ export function SesionesPanel({
         marginLeft: level * 10,
       }}
     >
-      <Pressable
-        accessibilityRole="button"
-        accessibilityLabel={name}
-        accessibilityState={{
-          expanded: !sectionIsCollapsed(values.collapsed, key, query),
-        }}
-        disabled={preferencesDisabled || Boolean(query.trim())}
-        onPress={() => alternar(key)}
-        style={({ pressed }) => ({
-          flex: 1,
-          minWidth: 0,
-          minHeight: 44,
-          flexDirection: "row",
-          alignItems: "center",
-          gap: 6,
-          opacity: pressed ? 0.6 : 1,
-        })}
-      >
-        <Text style={{ color: theme.colors.foregroundMuted, width: 10 }}>
-          {sectionIsCollapsed(values.collapsed, key, query) ? "▸" : "▾"}
-        </Text>
-        <Text
-          numberOfLines={1}
-          style={{
-            flex: 1,
-            minWidth: 0,
-            color:
-              level === 0
-                ? theme.colors.foreground
-                : theme.colors.foregroundMuted,
-            fontSize: level === 0 ? 13 : 12,
-            fontWeight: level === 0 ? "600" : "500",
-          }}
-        >
-          {name}
-        </Text>
-      </Pressable>
+      <SectionToggle name={name} collapsed={sectionIsCollapsed(values.collapsed, key, query)}
+        disabled={preferencesDisabled || Boolean(query.trim())} mobile={mobile} theme={theme} onToggle={() => alternar(key)} />
       {onAdd
         ? iconButton(
             level === 0 ? `New workspace in ${name}` : T.newSessionIn(name),
@@ -949,11 +932,12 @@ export function SesionesPanel({
     w: ReturnType<typeof buildHierarchy<Sesion>>[number]["workspaces"][number],
     projectKey:string,
     historical=false,
+    headerOnly=false,
   ) => {
     const key = `workspace:${w.key}`;
     return (
       <View key={w.key}>
-        <View style={{flexDirection:"row",alignItems:"center"}}><View style={{flex:1}}>{heading(
+        <View style={{flexDirection:"row",alignItems:"center",minWidth:0}}><View style={{flex:1,minWidth:0}}>{heading(
           w.title || w.name,
           key,
           1,
@@ -962,7 +946,7 @@ export function SesionesPanel({
           workspaceGroup(projectKey,historical),w.key,
         )}</View><Pressable accessibilityRole="button" accessibilityLabel={`Actions for ${w.title || w.name}`} disabled={selecting || batchRunning || !w.available || w.serverId !== host.id} onPress={()=>setWorkspaceMenu(workspaceMenu===w.key?null:w.key)} style={{padding:8}}><Icon name="MoreHorizontal" size={16} color={theme.colors.foregroundMuted}/></Pressable></View>
         {workspaceMenu===w.key ? <View accessibilityRole="menu" style={{marginLeft:20,borderWidth:1,borderColor:theme.colors.border,borderRadius:10,padding:4,backgroundColor:theme.colors.surface2}}>{["Rename","Delete"].map((label,i)=><Pressable key={label} accessibilityRole="menuitem" onPress={()=>{setWorkspaceMenu(null);setManage({kind:"workspace",id:w.id,serverId:w.serverId,name:w.title||w.name,deleting:Boolean(i)});}} style={{minHeight:32,paddingHorizontal:10,flexDirection:"row",alignItems:"center",gap:8}}><Icon name={i?"Trash2":"Pencil"} size={16} color={i?theme.colors.statusDanger:theme.colors.foregroundMuted}/><Text style={{fontSize:13,color:i?theme.colors.statusDanger:theme.colors.foreground}}>{label}</Text></Pressable>)}</View>:null}
-        {sectionIsCollapsed(values.collapsed, key, query) ? null : (
+        {headerOnly || sectionIsCollapsed(values.collapsed, key, query) ? null : (
           <View style={{ marginLeft: 20, gap: mobile ? 4 : 2 }}>
             {orderItems(w.sessions.filter(s=>!activeSubagents.attached.has(s.clave)),order.groups[sessionGroup(w.key)],s=>s.clave,'start').map(s=>fila(s,sessionGroup(w.key)))}
             {!w.sessions.length ? (
@@ -973,6 +957,43 @@ export function SesionesPanel({
         )}
       </View>
     );
+  };
+
+  type ProjectNode = typeof activeTree[number];
+  type WorkspaceNode = ProjectNode["workspaces"][number];
+  type VisibleRow = { key: string } & (
+    { kind: "project"; project: ProjectNode } |
+    { kind: "workspace"; workspace: WorkspaceNode; projectKey: string } |
+    { kind: "session"; session: Sesion; group: string } |
+    { kind: "empty" }
+  );
+  const virtualRows: VisibleRow[] = [];
+  for (const project of activeTree) {
+    virtualRows.push({ kind: "project", key: `project:${project.key}`, project });
+    if (sectionIsCollapsed(values.collapsed, `project:${project.key}`, query)) continue;
+    for (const w of orderItems(project.workspaces.filter(w => w.available || w.sessions.length > 0), order.groups[workspaceGroup(project.key)], w => w.key)) {
+      virtualRows.push({ kind: "workspace", key: `workspace:${w.key}`, workspace: w, projectKey: project.key });
+      if (sectionIsCollapsed(values.collapsed, `workspace:${w.key}`, query)) continue;
+      for (const s of orderItems(w.sessions.filter(s => !activeSubagents.attached.has(s.clave)), order.groups[sessionGroup(w.key)], s => s.clave, "start"))
+        virtualRows.push({ kind: "session", key: s.clave, session: s, group: sessionGroup(w.key) });
+      if (!w.sessions.length) virtualRows.push({ kind: "empty", key: `empty:${w.key}` });
+    }
+  }
+  const archivedRows: ({ key: string; heading: string } | { key: string; session: Sesion; group: string })[] = [];
+  for (const { project, workspace: w } of archivedGroups) {
+    archivedRows.push({ key: `archive:${w.key}`, heading: `${hosts.length > 1 ? (hosts.find(h => h.serverId === w.serverId)?.label || w.serverId) + " · " : ""}${project.projectCustomName || project.projectDisplayName} / ${w.title || w.name}` });
+    for (const session of orderItems(w.archived.filter(s => !archivedSubagents.attached.has(s.clave)), order.groups[sessionGroup(w.key, true)], s => s.clave, "start"))
+      archivedRows.push({ key: session.clave, session, group: sessionGroup(w.key, true) });
+  }
+  const renderVirtualRow = ({ item }: { item: VisibleRow }) => {
+    if (item.kind === "project") {
+      const project = item.project;
+      return heading(`${hosts.length > 1 ? (hosts.find(h => h.serverId === project.serverId)?.label || project.serverId) + " · " : ""}${project.projectCustomName || project.projectDisplayName}`,
+        item.key, 0, () => setIntent({ kind: "workspace", project }), !project.available || project.serverId !== host.id, groupKey("projects"), project.key);
+    }
+    if (item.kind === "workspace") return workspaceNode(item.workspace, item.projectKey, false, true);
+    if (item.kind === "session") return <View style={{ marginLeft: mobile ? 12 : 20 }}>{fila(item.session, item.group)}</View>;
+    return <Text style={[st.vacio, { marginLeft: 20 }]}>{T.ninguna}</Text>;
   };
 
   const batchToolbar = (selecting ? <BatchToolbar theme={theme} count={selectedSessions.length} archiveCount={archiveSelection.length} allSelected={allSelected} hasCandidates={candidates.length > 0} canDelete={deletableSelection} running={batchRunning} progress={batchProgress}
@@ -992,24 +1013,30 @@ export function SesionesPanel({
   };
 
   return (
-    <View ref={shortcutRoot} style={{flex:1}} testID="sessions-shortcut-root">
+    <View ref={shortcutRoot} style={{flex:1,minWidth:0,minHeight:0}} testID="sessions-shortcut-root">
+    {providerPreferences.error ? <View style={{ paddingHorizontal: 8 }}>
+      <Text style={{ color: theme.colors.statusWarning, fontSize: 12 }}>{providerPreferences.invalid
+        ? "Provider preferences are invalid; they have not been reset."
+        : "Provider preferences are retrying automatically. Your selected provider is kept."}</Text>
+      <Pressable accessibilityRole="button" onPress={() => void providerPreferences.reload()} style={{ minHeight: 44, justifyContent: "center" }}><Text style={{ color: theme.colors.foreground }}>Retry provider preferences</Text></Pressable>
+    </View> : null}
+    <ArchiveNotice theme={theme} jobs={archive.jobs} error={archive.error}
+      onRetry={job => { const session = sesiones.get(`${job.serverId}:${job.rootId}`); if (session) void operate(session, "archive"); }}
+      onDismiss={job => archive.clearFailure(job.serverId, job.rootId)} />
     {!archivesOpen ? <OrderSaveNotice theme={theme} error={order.error} retrying={order.retrying} saving={order.saving} onRetry={order.retry} /> : null}
     <SubagentOverlay theme={theme}>
     <DragProvider mobile={mobile} onScrollLockChange={setMobileDragActive} orders={order.groups} scrollRef={scrollRef} metrics={scrollMetrics} onMove={order.move} onStart={()=>{setRevealed(null);setWorkspaceMenu(null);}}>
       {!archivesOpen ? batchToolbar : null}
-      <ScrollView
-        ref={scrollRef}
-        {...(mobile ? {scrollEnabled: !mobileDragActive} : {})}
-        removeClippedSubviews={false}
-        scrollEventThrottle={16}
-        onScroll={event=>{scrollMetrics.current.offset=event.nativeEvent.contentOffset.y;}}
-        onContentSizeChange={(_,height)=>{scrollMetrics.current.contentHeight=height;}}
-        onLayout={event=>{scrollMetrics.current.viewportHeight=event.nativeEvent.layout.height;}}
-        style={st.root}
-        contentContainerStyle={st.content}
-        keyboardShouldPersistTaps="handled"
-        onScrollBeginDrag={() => setRevealed(null)}
-      >
+      <FlatList
+        ref={listRef}
+        data={virtualRows}
+        renderItem={renderVirtualRow}
+        keyExtractor={item => item.key}
+        initialNumToRender={mobile ? 20 : 40}
+        maxToRenderPerBatch={20}
+        windowSize={11}
+        ListHeaderComponent={<View>
+
         <View style={{ flexDirection: "row", alignItems: "center" }}>
           <Text
             numberOfLines={1}
@@ -1150,15 +1177,13 @@ export function SesionesPanel({
             ) : null}
           </View>
         ) : null}
-        {preferences.status === "loading" ? (
+        {!preferences.ready ? (
           <Text style={st.vacio}>{T.loadingPreferences}</Text>
         ) : null}
-        {preferences.status === "error" ||
-        preferences.status === "invalid" ||
-        preferences.saveError ? (
+        {preferences.error ? (
           <View>
             <Text style={[st.vacio, { color: theme.colors.statusDanger }]}>
-              {T.preferencesError}
+              {preferences.invalid ? T.preferencesError : "Preferences are being retried automatically. Your changes are kept."}
             </Text>
             <Pressable
               accessibilityRole="button"
@@ -1194,28 +1219,8 @@ export function SesionesPanel({
               </Text>
             </Pressable>
           ))}
-        {activeTree.map((project) => (
-          <View key={project.key}>
-            {heading(
-              `${hosts.length > 1 ? (hosts.find((h) => h.serverId === project.serverId)?.label || project.serverId) + " · " : ""}${project.projectCustomName || project.projectDisplayName}`,
-              `project:${project.key}`,
-              0,
-              () => setIntent({ kind: "workspace", project }),
-              !project.available || project.serverId !== host.id,
-              groupKey('projects'),project.key,
-            )}
-            {sectionIsCollapsed(
-              values.collapsed,
-              `project:${project.key}`,
-              query,
-            ) ? null : (
-              <>
-                {orderItems(project.workspaces.filter(w=>w.available||w.sessions.length>0),order.groups[workspaceGroup(project.key)],w=>w.key).map(w=>workspaceNode(w,project.key))}
-
-              </>
-            )}
-          </View>
-        ))}
+        </View>}
+        ListFooterComponent={<View>
         {!activeTree.length ? (
           <Text style={st.vacio}>
             {query.trim()
@@ -1230,9 +1235,20 @@ export function SesionesPanel({
             {T.sinConexion}: {caidos.map((h) => h.label).join(", ")}
           </Text>
         ) : null}
-      </ScrollView>
+        </View>}
+        {...(mobile ? { scrollEnabled: !mobileDragActive } : {})}
+        removeClippedSubviews={false}
+        scrollEventThrottle={16}
+        onScroll={event => { scrollMetrics.current.offset = event.nativeEvent.contentOffset.y; }}
+        onContentSizeChange={(_, height) => { scrollMetrics.current.contentHeight = height; }}
+        onLayout={event => { scrollMetrics.current.viewportHeight = event.nativeEvent.layout.height; }}
+        style={[st.root, { minHeight: 0 }]}
+        contentContainerStyle={st.content}
+        keyboardShouldPersistTaps="handled"
+        onScrollBeginDrag={() => setRevealed(null)}
+      />
       <Modal title={T.archivadas} open={archivesOpen} onOpenChange={open => { if (!open) closeArchives(); }}>
-        <Modal.Content>
+        <Modal.Content scrollable={false} style={{ flex: 1, minHeight: 0 }} contentContainerStyle={{ flex: 1, minHeight: 0, padding: mobile ? 8 : 12, gap: 4 }}>
         <SubagentOverlay theme={theme} inSheet>
           {archivesOpen ? <OrderSaveNotice theme={theme} error={order.error} retrying={order.retrying} saving={order.saving} onRetry={order.retry} /> : null}
           <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "flex-end" }}>
@@ -1241,17 +1257,14 @@ export function SesionesPanel({
           {archivesOpen ? batchToolbar : null}
           {archivesOpen ? <UndoDeleteToast inline count={deletion.pending.length} errors={deletion.errors}
             theme={theme} onUndo={deferredDelete.undo} onClearErrors={deferredDelete.clearErrors} /> : null}
-          <View>
-            {archivesOpen ? archivedGroups.map(({ project, workspace: w }) => (
-              <View key={w.key} style={{ gap: mobile ? 4 : 2, paddingBottom: 10 }}>
-                <Text numberOfLines={1} style={{ color: theme.colors.foregroundMuted, fontSize: 12, paddingVertical: 8 }}>
-                  {`${hosts.length > 1 ? (hosts.find(h => h.serverId === w.serverId)?.label || w.serverId) + " · " : ""}${project.projectCustomName || project.projectDisplayName} / ${w.title || w.name}`}
-                </Text>
-                {orderItems(w.archived.filter(s=>!archivedSubagents.attached.has(s.clave)), order.groups[sessionGroup(w.key, true)], item => item.clave, "start").map(item => fila(item, sessionGroup(w.key, true)))}
-              </View>
-            )) : null}
-            {!archivedGroups.length ? <Text style={st.vacio}>{T.noArchived}</Text> : null}
-          </View>
+          {archivesOpen ? <FlatList data={archivedRows} keyExtractor={item => item.key}
+            renderItem={({ item }) => "heading" in item
+              ? <Text numberOfLines={mobile ? 2 : 1} style={{ color: theme.colors.foregroundMuted, fontSize: 12, paddingVertical: 8 }}>{item.heading}</Text>
+              : fila(item.session, item.group)}
+            style={{ flex: 1, minHeight: 0 }} keyboardShouldPersistTaps="handled"
+            initialNumToRender={20} maxToRenderPerBatch={20} windowSize={11} removeClippedSubviews={false}
+            ListEmptyComponent={<Text style={st.vacio}>{T.noArchived}</Text>}
+            onScrollBeginDrag={() => setRevealed(null)} /> : null}
         </SubagentOverlay>
         </Modal.Content>
       </Modal>
