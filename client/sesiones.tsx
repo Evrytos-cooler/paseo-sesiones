@@ -11,7 +11,7 @@ import { groupSubagents, isEmptySession, parentSessionId } from "./subagents";
 import { SubagentIcons } from "./subagent-icons";
 import { sessionDeletes } from "./deferred-delete";
 import { UndoDeleteToast } from "./undo-delete-toast";
-import { archiveUndoStore } from "./archive-undo";
+import { archiveUndoStore, type ArchiveUndoEntry } from "./archive-undo";
 import { UndoArchiveToast } from "./archive-undo-toast";
 import { familyIds, sortArchivedSessions } from "./archive-display";
 import { sessionSelection } from "./session-selection";
@@ -574,7 +574,7 @@ export function SesionesPanel({
     try {
       if (action === "archive") {
         await archive.stage(s);
-        archiveUndoStore.stage({ serverId: s.serverId, rootId: s.id, memberIds: familyIds(s, allSessions) });
+        archiveUndoStore.stage({ serverId: s.serverId, rootId: s.id, memberIds: familyIds(s, allSessions), name: s.title?.trim() || s.id.slice(0, 7) });
       } else {
         if (s.serverId !== host.id) throw new Error(T.deleteOnHost);
         const result = await deleteRpc({ agentId: s.id, serverId: s.serverId });
@@ -601,14 +601,14 @@ export function SesionesPanel({
     if (!r.ok) throw new Error(r.error ?? T.noRecuperada);
   };
   const archiveUndo = useSyncExternalStore(archiveUndoStore.subscribe, archiveUndoStore.getPending, archiveUndoStore.getPending);
-  const undoArchive = async () => {
-    const entries = archiveUndoStore.undo();
-    for (const entry of entries) {
-      const job = archive.jobs.find(j => j.serverId === entry.serverId && j.rootId === entry.rootId)
-        ?? { id: entry.rootId, serverId: entry.serverId, rootId: entry.rootId, memberIds: entry.memberIds, status: "queued" as const };
-      archive.undo(job, restoreSession);
-    }
+  const undoArchive = (entry: ArchiveUndoEntry) => {
+    const stored = archiveUndoStore.undo(entry);
+    if (!stored) return;
+    const job = archive.jobs.find(j => j.serverId === stored.serverId && j.rootId === stored.rootId)
+      ?? { id: stored.rootId, serverId: stored.serverId, rootId: stored.rootId, memberIds: stored.memberIds, status: "queued" as const };
+    archive.undo(job, restoreSession);
   };
+  const dismissArchive = (entry: ArchiveUndoEntry) => archiveUndoStore.dismiss(entry);
 
   const requestDelete = (targets: readonly Sesion[]) => {
     if (batchLock.current || !canDeleteSelection(targets, host.id)) return;
@@ -1380,9 +1380,9 @@ export function SesionesPanel({
       {!archivesOpen ? <UndoDeleteToast count={deletion.pending.length} errors={deletion.errors}
         theme={theme} onUndo={deferredDelete.undo} onClearErrors={deferredDelete.clearErrors} /> : null}
       {!archivesOpen ? <UndoArchiveToast
-        count={archiveUndo.reduce((total, entry) => total + entry.memberIds.length, 0)}
+        entries={archiveUndo}
         theme={theme} bottom={deletion.pending.length || deletion.errors.length ? 84 : 12}
-        onUndo={() => void undoArchive()} /> : null}
+        onUndo={entry => undoArchive(entry)} onDismiss={entry => dismissArchive(entry)} /> : null}
     </DragProvider>
     </SubagentOverlay>
     </View>
