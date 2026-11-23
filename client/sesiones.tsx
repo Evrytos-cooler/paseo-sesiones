@@ -184,10 +184,16 @@ function tinte(color: string, alfa: string): string {
   return /^#[0-9a-f]{6}$/i.test(color) ? `${color}${alfa}` : "transparent";
 }
 
-const agentSources = new Map<string, ReturnType<typeof createSharedSource<Map<string, Sesion>>>>();
+interface HostDirectoryState {
+  map: Map<string, Sesion>;
+}
+const EMPTY_DIRECTORY: HostDirectoryState = { map: new Map() };
+const agentSources = new Map<string, ReturnType<typeof createSharedSource<HostDirectoryState>>>();
 export function stopAgentSources() { agentSources.forEach(source => source.dispose()); agentSources.clear(); }
 // Una suscripción al directorio de agentes por cada host conectado en la app.
 // getPaseoClient reutiliza la conexión de la app: no hace falta el plugin en los otros daemons.
+// The full directory loads through a small parallel page pipeline so mobile first paint
+// stays responsive while every page still arrives; live updates merge into the same map.
 function useSesionesDeHost(
   serverId: string,
   host: string,
@@ -195,65 +201,71 @@ function useSesionesDeHost(
 ): Map<string, Sesion> {
   const source = useMemo(() => {
     let source = agentSources.get(serverId);
-    if (!source) { source = createSharedSource(new Map<string, Sesion>()); agentSources.set(serverId, source); }
+    if (!source) { source = createSharedSource(EMPTY_DIRECTORY); agentSources.set(serverId, source); }
     return source;
   }, [serverId]);
-  const sesiones = useSyncExternalStore(source.subscribe, source.getSnapshot, source.getSnapshot);
-  const setSesiones = source.update;
+  const directory = useSyncExternalStore(source.subscribe, source.getSnapshot, source.getSnapshot);
+  const setDirectory = source.update;
+  const mergePage = useCallback((entries: readonly { agent: Snapshot; project?: Lugar }[]) => {
+    setDirectory(prev => {
+      const m = new Map(prev.map);
+      for (const { agent, project } of entries)
+        if (agent.internal) m.delete(agent.id);
+        else m.set(agent.id, aSesion(agent, serverId, host, project, prev.map.get(agent.id)));
+      return { map: m };
+    });
+  }, [serverId, host, setDirectory]);
+  const mergeUpdate = useCallback((u: { kind: "upsert"; agent: Snapshot; project?: Lugar } | { kind: "remove"; agentId: string }) => {
+    setDirectory(prev => {
+      const m = new Map(prev.map);
+      if (u.kind === "upsert") {
+        if (u.agent.internal) m.delete(u.agent.id);
+        else m.set(u.agent.id, aSesion(u.agent, serverId, host, u.project, prev.map.get(u.agent.id)));
+      } else m.delete(u.agentId);
+      return { map: m };
+    });
+  }, [serverId, host, setDirectory]);
   useEffect(() => {
     if (!activo) return undefined;
     return source.retain(() => {
     const vida = new AbortController();
     let soltar: (() => void) | undefined;
-    const changes = new Map<string, Sesion | null>();
-    const permissionChanges = new Map<string, Snapshot | null>();
-    const cargar = (
-      entries: readonly { agent: Snapshot; project?: Lugar }[],
-    ) => {
-      const m = new Map<string, Sesion>();
-      for (const { agent, project } of entries)
-        if (!agent.internal)
-          m.set(agent.id, aSesion(agent, serverId, host, project));
-      for (const [id, session] of changes) { if (session) m.set(id, session); else m.delete(id); }
-      const snapshots = new Map(entries.map(entry => [entry.agent.id, entry.agent]));
-      for (const [id, snapshot] of permissionChanges) { if (snapshot) snapshots.set(id, snapshot); else snapshots.delete(id); }
-      changes.clear(); permissionChanges.clear();
-      approvalNotices.replaceHost(serverId, host, [...snapshots.values()]);
-      setSesiones(m);
-    };
+    let owned: { release(): Promise<void> } | undefined;
+    let retrySubscription: ReturnType<typeof setTimeout> | undefined;
     const options = {
       includeBackground: true,
       filter: { includeArchived: true, includeBackground: true },
       signal: vida.signal,
     };
-    let owned: { release(): Promise<void> } | undefined;
-    let loading = false,
-      again = false;
-    const reload = async (first?: { entries: { agent: Snapshot; project?: Lugar }[]; pageInfo: { hasMore: boolean; nextCursor?: string | null } }) => {
-      if (vida.signal.aborted) return;
-      if (loading) {
-        again = true;
-        return;
-      }
-      loading = true;
-      do {
-        again = false;
-        try {
-          changes.clear(); permissionChanges.clear();
-          let initial = first; first = undefined;
-          const entries = await listAllPages<{ agent: Snapshot; project?: Lugar }>((cursor) => {
-            if (!cursor && initial) { const page = initial; initial = undefined; return Promise.resolve(page); }
-            return getPaseoClient(serverId).agents.list({ ...options, page: { limit: 200, ...(cursor ? { cursor } : {}) } });
-          });
-          if (!vida.signal.aborted) cargar(entries);
-        } catch (error) {
-          if (!vida.signal.aborted)
-            console.error(`[sesiones] could not load agents of ${host}`, error);
+    const loadRest = async (startCursor: string | null | undefined) => {
+      if (!startCursor) return;
+      let cursor: string | null | undefined = startCursor;
+      const waiters: (() => void)[] = [];
+      let running = 0;
+      const worker = async () => {
+        for (;;) {
+          if (running >= 4) { await new Promise<void>(resolve => waiters.push(resolve)); continue; }
+          const next = cursor;
+          cursor = undefined;
+          if (!next) return;
+          running++;
+          try {
+            const page = await getPaseoClient(serverId).agents.list({ ...options, page: { limit: 200, cursor: next } });
+            if (!vida.signal.aborted) {
+              mergePage(page.entries);
+              cursor = page.pageInfo.hasMore ? page.pageInfo.nextCursor : undefined;
+            }
+          } catch (error) {
+            if (!vida.signal.aborted) console.error(`[sesiones] could not load a page of ${host}`, error);
+            return;
+          } finally {
+            running--;
+            waiters.shift()?.();
+          }
         }
-      } while (again && !vida.signal.aborted);
-      loading = false;
+      };
+      await Promise.all([worker(), worker(), worker(), worker()]);
     };
-    let retrySubscription: ReturnType<typeof setTimeout> | undefined;
     const connect = () => { void getPaseoClient(serverId).agents
       .list({ ...options, subscribe: {}, page: { limit: 200 } })
       .then((result) => {
@@ -262,34 +274,18 @@ function useSesionesDeHost(
           return;
         }
         owned = result.subscription;
-        const bootstrap = createBootstrapDelivery(result, page => { void reload(page); });
+        const bootstrap = createBootstrapDelivery(result, page => {
+          mergePage(page.entries);
+          void loadRest(page.pageInfo.nextCursor);
+        });
         soltar = result.subscription.subscribe({
           snapshot: bootstrap.snapshot,
           update: (message) => {
             if (message.type !== "agent_update") return;
             const u = message.payload;
-            if (loading) permissionChanges.set(u.kind === "upsert" ? u.agent.id : u.agentId, u.kind === "upsert" ? u.agent : null);
             if (u.kind === "upsert") approvalNotices.upsert(serverId, host, u.agent);
             else approvalNotices.remove(serverId, u.agentId);
-            setSesiones((prev) => {
-              const m = new Map(prev);
-              if (u.kind === "upsert") {
-                if (u.agent.internal) m.delete(u.agent.id);
-                else
-                  m.set(
-                    u.agent.id,
-                    aSesion(
-                      u.agent,
-                      serverId,
-                      host,
-                      u.project,
-                      prev.get(u.agent.id),
-                    ),
-                  );
-              } else m.delete(u.agentId);
-              if (loading) { const id = u.kind === "upsert" ? u.agent.id : u.agentId; changes.set(id, m.get(id) ?? null); }
-              return m;
-            });
+            mergeUpdate(u.kind === "upsert" ? u : { kind: "remove", agentId: u.agentId });
           },
         });
         bootstrap.finish();
@@ -301,18 +297,16 @@ function useSesionesDeHost(
         }
       }); };
     connect();
-    const poll = setInterval(() => void reload(), 30_000);
     return () => {
-      clearInterval(poll);
       if (retrySubscription) clearTimeout(retrySubscription);
       vida.abort();
       soltar?.();
       void owned?.release().catch(() => {});
     };
     });
-  }, [serverId, host, activo, source]);
+  }, [serverId, host, activo, source, mergePage, mergeUpdate]);
 
-  return sesiones;
+  return directory.map;
 }
 
 const VACIO = new Map<string, Sesion>();
@@ -1059,6 +1053,7 @@ export function SesionesPanel({
         initialNumToRender={mobile ? 20 : 40}
         maxToRenderPerBatch={20}
         windowSize={11}
+        onEndReachedThreshold={0.5}
         ListHeaderComponent={<View>
 
         <View style={{ flexDirection: "row", alignItems: "center" }}>

@@ -10,7 +10,7 @@ Session rows show the name, status color, and status tag. An outlined Empty badg
 
 Search matches project, workspace and session names and temporarily expands matching ancestors. Collapsed groups and workspace provider defaults are saved on the host and shared by authorized clients. The Archive icon in the header opens recently archived sessions in a separate dialog, grouped by project and workspace, within the current project/search scope. The regular tree shows active sessions and current workspaces. Favorites and attention-count badges are no longer displayed.
 
-Opening Sessions adds its panel to every current workspace on the owning host, returning to the original workspace afterward. The panel also detects new workspaces. Panel setup runs separately on each connected client. Lists load all pages and subscribe to directory changes.
+Opening Sessions adds its panel to every current workspace on the owning host, returning to the original workspace afterward. The panel also detects new workspaces. Panel setup runs separately on each connected client. Lists load every page through a bounded parallel pipeline and merge live directory updates into the same cache.
 
 The panel reads project, workspace, session and provider metadata through existing app connections. Its backend connects to the local daemon using the installed Paseo CLI connection module and credentials. Host settings persist collapsed groups and provider defaults. Creation sends no initial prompt. Archive, restore, and permanent deletion run only when requested; deletion and restoration are limited to the plugin's owning host. Restoration falls back to the installed Paseo CLI if its connection module is unavailable.
 

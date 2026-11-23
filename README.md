@@ -87,7 +87,7 @@ New session asks only for the session name, then opens an empty Codex GPT-6.1 So
 
 ## Limitations
 
-- It loads every agent-directory page. A shared cache and one observation per host avoid duplicate loads across workspace panels; virtual lists mount only the current window.
+- It loads every agent-directory page through a small parallel pipeline, so large directories arrive quickly without blocking first paint. A shared cache and one observation per host avoid duplicate loads across workspace panels, and live updates merge incrementally instead of restarting the full directory read.
 - Paseo doesn't tell the plugin which tab you have focused, so the highlighted row is the last one
   you opened from the panel, not necessarily the one you are looking at.
 - Listing doesn't require installing the plugin on every host, because it uses the app's
