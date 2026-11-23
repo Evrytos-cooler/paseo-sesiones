@@ -87,7 +87,7 @@ New session asks only for the session name, then opens an empty Codex GPT-6.1 So
 
 ## Limitations
 
-- It loads every agent-directory page through a small parallel pipeline, so large directories arrive quickly without blocking first paint. A shared cache and one observation per host avoid duplicate loads across workspace panels, and live updates merge incrementally instead of restarting the full directory read.
+- The active list loads only the sessions Paseo reports as active, one page at a time through a small parallel pipeline. Archived sessions are fetched on demand when the recently archived dialog opens, newest first, so a host with thousands of historical closed sessions never slows the main list.
 - Paseo doesn't tell the plugin which tab you have focused, so the highlighted row is the last one
   you opened from the panel, not necessarily the one you are looking at.
 - Listing doesn't require installing the plugin on every host, because it uses the app's

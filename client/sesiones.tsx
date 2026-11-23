@@ -233,8 +233,6 @@ function useSesionesDeHost(
     let owned: { release(): Promise<void> } | undefined;
     let retrySubscription: ReturnType<typeof setTimeout> | undefined;
     const options = {
-      includeBackground: true,
-      filter: { includeArchived: true, includeBackground: true },
       signal: vida.signal,
     };
     const loadRest = async (startCursor: string | null | undefined) => {
@@ -309,26 +307,72 @@ function useSesionesDeHost(
   return directory.map;
 }
 
+// Archived sessions load on demand when the archived dialog opens: newest first,
+// one page at a time. This keeps the active list small and fast on mobile.
+function useArchivedSessions(
+  serverId: string,
+  host: string,
+  open: boolean,
+  limit: number,
+): { sesiones: Map<string, Sesion>; hasMore: boolean; loading: boolean } {
+  const [state, setState] = useState<{ sesiones: Map<string, Sesion>; hasMore: boolean; loading: boolean }>({ sesiones: new Map(), hasMore: false, loading: false });
+  useEffect(() => {
+    if (!open) return undefined;
+    const vida = new AbortController();
+    let alive = true;
+    setState(prev => ({ ...prev, loading: true }));
+    getPaseoClient(serverId).agents.list({
+      filter: { includeArchived: true },
+      sort: [{ key: "updated_at", direction: "desc" }],
+      page: { limit },
+      signal: vida.signal,
+    })
+      .then(page => {
+        if (!alive) return;
+        const m = new Map<string, Sesion>();
+        for (const { agent, project } of page.entries)
+          if (agent.archivedAt && !agent.internal)
+            m.set(agent.id, aSesion(agent, serverId, host, project));
+        setState({ sesiones: m, hasMore: page.pageInfo.hasMore, loading: false });
+      })
+      .catch(error => {
+        if (!alive) return;
+        console.error(`[sesiones] could not load archived sessions of ${host}`, error);
+        setState(prev => ({ ...prev, loading: false }));
+      });
+    return () => { alive = false; vida.abort(); };
+  }, [serverId, host, open, limit]);
+  return state;
+}
+
 const VACIO = new Map<string, Sesion>();
 
 function Fuente({
   serverId,
   host,
   activo,
+  archivesOpen,
+  archiveLimit,
   onCambio,
   onCatalog,
+  onArchived,
   refresh,
 }: {
   serverId: string;
   host: string;
   activo: boolean;
+  archivesOpen: boolean;
+  archiveLimit: number;
   refresh: number;
   onCambio: (serverId: string, sesiones: Map<string, Sesion>) => void;
   onCatalog: (serverId: string, catalog: Catalog) => void;
+  onArchived: (serverId: string, archived: { sesiones: Map<string, Sesion>; hasMore: boolean; loading: boolean }) => void;
 }) {
   const sesiones = useSesionesDeHost(serverId, host, activo);
   const catalog = useCatalog(serverId, activo, refresh);
+  const archived = useArchivedSessions(serverId, host, archivesOpen, archiveLimit);
   useEffect(() => onCambio(serverId, sesiones), [serverId, sesiones, onCambio]);
+  useEffect(() => onArchived(serverId, archived), [serverId, archived, onArchived]);
   useEffect(() => onCatalog(serverId, catalog), [serverId, catalog, onCatalog]);
   useEffect(() => () => onCambio(serverId, VACIO), [serverId, onCambio]);
   return null;
@@ -390,6 +434,14 @@ export function SesionesPanel({
     setCatalogs((prev) =>
       prev[serverId] === catalog ? prev : { ...prev, [serverId]: catalog },
     );
+  }, []);
+  const [archivedByHost, setArchivedByHost] = useState<Record<string, { sesiones: Map<string, Sesion>; hasMore: boolean; loading: boolean }>>({});
+  const onArchived = useCallback((serverId: string, archived: { sesiones: Map<string, Sesion>; hasMore: boolean; loading: boolean }) => {
+    setArchivedByHost(prev => {
+      const old = prev[serverId];
+      if (old && old.sesiones === archived.sesiones && old.hasMore === archived.hasMore && old.loading === archived.loading) return prev;
+      return { ...prev, [serverId]: archived };
+    });
   }, []);
   const projects = hosts.flatMap((h) => catalogs[h.serverId]?.projects || []);
   const workspaces = hosts.flatMap(
@@ -596,9 +648,14 @@ export function SesionesPanel({
     query,
   ), order.groups[groupKey('projects')], project => project.key);
   const archivedGroups = tree.flatMap(p => p.workspaces.filter(w => w.archived.length).map(w => ({ project: p, workspace: w })));
+  const archivedSessions = sortArchivedSessions(
+    Object.values(archivedByHost).flatMap(entry => [...entry.sesiones.values()]),
+  );
+  const archivedHasMore = Object.values(archivedByHost).some(entry => entry.hasMore);
+  const archivedLoading = Object.values(archivedByHost).some(entry => entry.loading);
   const activeSubagents = groupSubagents(activeTree.flatMap(p => p.workspaces.flatMap(w => w.sessions)));
-  const archivedSubagents = groupSubagents(archivedGroups.flatMap(({workspace}) => workspace.archived));
-  const scopedSessions = tree.flatMap(p => p.workspaces.flatMap(w => archivesOpen ? w.archived : w.sessions));
+  const archivedSubagents = groupSubagents(archivedSessions);
+  const scopedSessions = archivesOpen ? archivedSessions : tree.flatMap(p => p.workspaces.flatMap(w => w.sessions));
   const selectionRows = [...new Map([...retainedTargets, ...scopedSessions].map(s => [s.clave, s])).values()];
   const selectedSessions = selectedInScope(selectionRows, selectedKeys);
   const archiveSelection = archiveTargets(selectedSessions);
@@ -647,7 +704,7 @@ export function SesionesPanel({
 
   const shortcutRoot=useRef<View>(null);
   const shortcutSessions=(archivesOpen
-    ? archivedGroups.flatMap(({workspace:w})=>orderItems(w.archived.filter(s=>!archivedSubagents.attached.has(s.clave)),order.groups[sessionGroup(w.key,true)],s=>s.clave,"start"))
+    ? archivedSessions.filter(s=>!archivedSubagents.attached.has(s.clave))
     : activeTree.flatMap(p=>sectionIsCollapsed(values.collapsed,"project:"+p.key,query)?[]:
       orderItems(p.workspaces.filter(w=>w.available||w.sessions.length>0),order.groups[workspaceGroup(p.key)],w=>w.key).flatMap(w=>
         sectionIsCollapsed(values.collapsed,"workspace:"+w.key,query)?[]:
@@ -996,9 +1053,6 @@ export function SesionesPanel({
     }
   }
   const [archiveVisibleCount, setArchiveVisibleCount] = useState(20);
-  const archivedSessions = sortArchivedSessions(
-    archivedGroups.flatMap(({ workspace: w }) => w.archived.filter(s => !archivedSubagents.attached.has(s.clave))),
-  );
   const visibleArchived = archivedSessions.slice(0, archiveVisibleCount);
   const archivedRows: { key: string; session: Sesion; group: string }[] =
     visibleArchived.map(session => ({ key: session.clave, session, group: "archived-flat" }));
@@ -1125,8 +1179,11 @@ export function SesionesPanel({
             serverId={h.serverId}
             host={h.label}
             activo={h.status === "online"}
+            archivesOpen={archivesOpen}
+            archiveLimit={archiveVisibleCount}
             onCambio={onCambio}
             onCatalog={onCatalog}
+            onArchived={onArchived}
             refresh={refresh}
           />
         ))}
@@ -1279,12 +1336,13 @@ export function SesionesPanel({
             style={{ flex: 1, minHeight: 0 }} keyboardShouldPersistTaps="handled"
             initialNumToRender={20} maxToRenderPerBatch={20} windowSize={11} removeClippedSubviews={false}
             ListEmptyComponent={<Text style={st.vacio}>{T.noArchived}</Text>}
-            ListFooterComponent={archivedSessions.length > archiveVisibleCount ? <Pressable
+            ListFooterComponent={archivedHasMore ? <Pressable
               accessibilityRole="button"
+              disabled={archivedLoading}
               onPress={() => setArchiveVisibleCount(count => count + 20)}
               style={{ minHeight: 44, alignItems: "center", justifyContent: "center" }}>
               <Text style={{ color: theme.colors.foreground, fontSize: 12 }}>
-                Show more ({archivedSessions.length - archiveVisibleCount} archived)
+                {archivedLoading ? "Loading…" : "Show more archived"}
               </Text>
             </Pressable> : null}
             onScrollBeginDrag={() => setRevealed(null)} /> : null}
