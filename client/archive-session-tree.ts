@@ -117,6 +117,12 @@ export function stopArchiveRetries(): void {
   for (const job of ownedJobs) job.cancel();
 }
 
+/** Cancels one in-app whole-tree archive (remote-host fallback undo). */
+export function cancelArchiveTree(host: string, rootId: string): void {
+  const job = state.families.get(treeKey(host, rootId));
+  job?.cancel();
+}
+
 /**
  * In-app whole-tree archive (remote-host fallback). Continues across panel
  * unmounts; SDK handles are re-acquired through `source` after every reconnect.

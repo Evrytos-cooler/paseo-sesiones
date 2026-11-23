@@ -1,6 +1,10 @@
-export interface ArchiveDisplayJob { id: string; serverId: string; rootId: string; memberIds: string[]; status: 'queued' | 'running' | 'completed' | 'failed'; error?: string }
+export interface ArchiveDisplayJob { id: string; serverId: string; rootId: string; memberIds: string[]; status: 'queued' | 'running' | 'completed' | 'failed' | 'cancelled'; error?: string }
 export interface ArchiveDisplaySession { id: string; serverId: string; parentAgentId?: string | null; archivedAt?: string | null }
 const key = (host: string, id: string) => `${host}:${id}`;
+/** Newest first; rows without a timestamp sort after dated rows without reordering input. */
+export function sortArchivedSessions<T extends { archivedAt?: string | null }>(sessions: readonly T[]): T[] {
+  return [...sessions].sort((a, b) => (b.archivedAt ?? "").localeCompare(a.archivedAt ?? ""));
+}
 export function familyIds(root: ArchiveDisplaySession, sessions: readonly ArchiveDisplaySession[]): string[] {
   const children = new Map<string, string[]>();
   for (const session of sessions) if (session.serverId === root.serverId && session.parentAgentId) {
@@ -20,7 +24,8 @@ export function createArchiveDisplay() {
   const publish = (error: string | null = state.error) => {
     const hidden = new Set<string>();
     for (const job of jobs.values()) {
-      if (job.status === 'failed') continue;
+      // Failed and cancelled jobs must not keep any row hidden: their rows are visible again.
+      if (job.status === 'failed' || job.status === 'cancelled') continue;
       const family = sessions.find(session => session.id === job.rootId && session.serverId === job.serverId);
       let descendants: string[] = [];
       try { if (family) descendants = familyIds(family, sessions); } catch { /* The server rejects cycles; retain only the accepted IDs until its result arrives. */ }
@@ -62,5 +67,11 @@ export function createArchiveDisplay() {
       }
     },
     clearFailure(serverId: string, rootId: string) { const identity = key(serverId, rootId), job = jobs.get(identity); if (job?.status === 'failed') { dismissed.add(job.id); jobs.delete(identity); } publish(null); },
+    /** Removes an undone job from the active set so its members stay visible. */
+    discard(serverId: string, rootId: string) {
+      const identity = key(serverId, rootId), job = jobs.get(identity);
+      if (job) { dismissed.add(job.id); jobs.delete(identity); }
+      publish(null);
+    },
   };
 }

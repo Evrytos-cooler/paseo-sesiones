@@ -1,14 +1,14 @@
 import { getPaseoClient, useRpc } from '@getpaseo/plugin/client';
 import { useEffect, useMemo, useSyncExternalStore } from 'react';
-import { enqueueArchiveJob, archiveJobStatus } from '../shared/archive-jobs';
+import { enqueueArchiveJob, archiveJobStatus, cancelArchiveJob } from '../shared/archive-jobs';
 import { createArchiveDisplay, type ArchiveDisplayJob, type ArchiveDisplaySession } from './archive-display';
-import { archiveSessionTree } from './archive-session-tree';
+import { archiveSessionTree, cancelArchiveTree } from './archive-session-tree';
 export const sessionArchives = createArchiveDisplay();
 let mutationEpoch = 0;
 const polling = new Map<string, { users: number; stop?: () => void }>();
 export function stopArchivePolling() { polling.forEach(entry => entry.stop?.()); polling.clear(); }
 export function useArchiveJobs(ownerId: string, sessions: readonly ArchiveDisplaySession[]) {
-  const enqueue = useRpc(enqueueArchiveJob), status = useRpc(archiveJobStatus);
+  const enqueue = useRpc(enqueueArchiveJob), status = useRpc(archiveJobStatus), cancel = useRpc(cancelArchiveJob);
   const entry = useMemo(() => {
     let entry = polling.get(ownerId);
     if (!entry) { entry = { users: 0 }; polling.set(ownerId, entry); }
@@ -53,5 +53,21 @@ export function useArchiveJobs(ownerId: string, sessions: readonly ArchiveDispla
       });
     },
     clearFailure: sessionArchives.clearFailure,
+    undo(job: ArchiveDisplayJob, restore: (session: ArchiveDisplaySession) => Promise<void>) {
+      if (job.serverId === ownerId) {
+        void cancel({ serverId: job.serverId, agentId: job.rootId }).catch(() => undefined);
+      } else {
+        cancelArchiveTree(job.serverId, job.rootId);
+      }
+      // Restore members the background job already archived before cancellation.
+      const memberIds = new Set(job.memberIds);
+      void Promise.all([...memberIds].map(async (id) => {
+        const session = sessions.find(entry => entry.serverId === job.serverId && entry.id === id);
+        if (!session?.archivedAt) return;
+        try { await restore(session); } catch (error) { console.error('[sesiones] archive undo restore failed', id, error); }
+      }));
+      // Drop the optimistic job now: any completed members were restored above.
+      sessionArchives.discard(job.serverId, job.rootId);
+    },
   };
 }

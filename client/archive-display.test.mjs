@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { createArchiveDisplay, familyIds } from './archive-display.ts';
+import { createArchiveDisplay, familyIds, sortArchivedSessions } from './archive-display.ts';
 const row = (id, parentAgentId = null, serverId = 'host', archivedAt = null) => ({ id, parentAgentId, serverId, archivedAt });
 const job = (status='running') => ({id:'job',serverId:'host',rootId:'root',memberIds:['root','child','grand'],status});
 test('archive hides the whole cached tree immediately without hiding other hosts or siblings', async () => {
@@ -39,4 +39,18 @@ test('cycles stop before enqueue and parallel unrelated roots do not block each 
   const first=store.stage(sessions[0],sessions,()=>new Promise(r=>resolve=r));
   await store.stage(sessions[1],sessions,async()=>({...job(),rootId:'other',memberIds:['other']}));
   assert(store.getSnapshot().hidden.has('host:other'));resolve(job());await first;
+});
+test('cancelled jobs restore visibility and discard removes them from the active set', async () => {
+  const sessions=[row('root'),row('child','root')],store=createArchiveDisplay();
+  await store.stage(sessions[0],sessions,async()=>job('running'));
+  assert(store.getSnapshot().hidden.has('host:root'));
+  store.receive([job('cancelled')]);
+  assert.equal(store.getSnapshot().hidden.size,0);
+  store.discard('host','root');
+  assert.deepEqual(store.getSnapshot().jobs,[]);
+});
+test('sortArchivedSessions orders newest first and keeps missing timestamps stable', () => {
+  const rows=[{id:'a',archivedAt:'2026-11-23T10:00:00Z'},{id:'b',archivedAt:'2026-11-23T12:00:00Z'},{id:'c',archivedAt:null}];
+  assert.deepEqual(sortArchivedSessions(rows).map(r=>r.id),['b','a','c']);
+  assert.deepEqual(rows.map(r=>r.id),['a','b','c']);
 });

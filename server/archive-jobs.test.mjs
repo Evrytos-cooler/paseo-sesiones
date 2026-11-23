@@ -301,3 +301,32 @@ test('stop parks active jobs as queued without marking them failed', async () =>
   assert.equal(job.error, undefined);
   rmSync(home, { recursive: true, force: true });
 });
+test('cancel aborts a running job and does not resume it on reload', async () => {
+  const home = makeHome();
+  const rows = [row(UUID(1)), row(UUID(2), UUID(1))];
+  let release;
+  const gate = new Promise(resolve => { release = resolve; });
+  const queue = new ArchiveJobQueue({ homeDir: home, sleep: immediateSleep() });
+  queue.start(fakeApi(rows, { gate: () => gate }).api);
+  const enqueued = await queue.enqueue({ serverId: OWNER, agentId: UUID(1) });
+  assert.equal(enqueued.ok, true);
+  const result = await queue.cancel({ serverId: OWNER, agentId: UUID(1) });
+  assert.equal(result.ok, true);
+  assert.equal(result.job.status, 'cancelled');
+  release();
+  await waitFor(() => queue.status({}).jobs[0].status === 'cancelled');
+  // A fresh queue reading the same persisted file must not resume a cancelled job.
+  const queue2 = new ArchiveJobQueue({ homeDir: home, sleep: immediateSleep() });
+  queue2.start(fakeApi(rows).api);
+  assert.equal(queue2.status({}).jobs[0].status, 'cancelled');
+  rmSync(home, { recursive: true, force: true });
+});
+test('cancel refuses remote hosts and unknown jobs without touching the queue', async () => {
+  const home = makeHome();
+  const rows = [row(UUID(1))];
+  const queue = new ArchiveJobQueue({ homeDir: home, sleep: immediateSleep() });
+  queue.start(fakeApi(rows).api);
+  assert.equal((await queue.cancel({ serverId: REMOTE, agentId: UUID(1) })).ok, false);
+  assert.equal((await queue.cancel({ serverId: OWNER, agentId: UUID(2) })).ok, false);
+  rmSync(home, { recursive: true, force: true });
+});

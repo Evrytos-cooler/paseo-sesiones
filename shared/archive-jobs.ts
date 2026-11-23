@@ -1,7 +1,7 @@
 import { defineRpc } from "@getpaseo/plugin";
 import { z } from "zod";
 
-export const ARCHIVE_JOB_STATUSES = ["queued", "running", "completed", "failed"] as const;
+export const ARCHIVE_JOB_STATUSES = ["queued", "running", "completed", "failed", "cancelled"] as const;
 export type ArchiveJobStatus = (typeof ARCHIVE_JOB_STATUSES)[number];
 
 /**
@@ -51,4 +51,14 @@ export const archiveJobStatus = defineRpc({
   name: "sesiones.archive-jobs.status",
   input: z.object({ ids: z.array(z.string().min(1)).max(200).optional() }),
   output: z.object({ jobs: z.array(archiveJobStateSchema) }),
+});
+
+/** Cancel one queued or running whole-tree archive. Completed archives are untouched. */
+export const cancelArchiveJob = defineRpc({
+  name: "sesiones.archive-jobs.cancel",
+  input: z.object({ serverId: z.string().min(1), agentId: z.string().uuid() }),
+  output: z.union([
+    z.object({ ok: z.literal(true), job: archiveJobStateSchema }),
+    z.object({ ok: z.literal(false), error: z.string() }),
+  ]),
 });

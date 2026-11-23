@@ -11,6 +11,9 @@ import { groupSubagents, isEmptySession, parentSessionId } from "./subagents";
 import { SubagentIcons } from "./subagent-icons";
 import { sessionDeletes } from "./deferred-delete";
 import { UndoDeleteToast } from "./undo-delete-toast";
+import { archiveUndoStore } from "./archive-undo";
+import { UndoArchiveToast } from "./archive-undo-toast";
+import { familyIds, sortArchivedSessions } from "./archive-display";
 import { sessionSelection } from "./session-selection";
 import { ManageDialog, type ManageTarget } from "./manage-dialog";
 import { Pressable } from "./hover-pressable";
@@ -509,9 +512,10 @@ export function SesionesPanel({
     setBusy((prev) => ({ ...prev, [s.clave]: action }));
     setFallos(({ [s.clave]: _, ...rest }) => rest);
     try {
-      if (action === "archive")
+      if (action === "archive") {
         await archive.stage(s);
-      else {
+        archiveUndoStore.stage({ serverId: s.serverId, rootId: s.id, memberIds: familyIds(s, allSessions) });
+      } else {
         if (s.serverId !== host.id) throw new Error(T.deleteOnHost);
         const result = await deleteRpc({ agentId: s.id, serverId: s.serverId });
         if (!result.ok) throw new Error(result.error || T.actionFailed);
@@ -528,6 +532,21 @@ export function SesionesPanel({
     } finally {
       actionLocks.current.delete(s.clave);
       setBusy(({ [s.clave]: _, ...rest }) => rest);
+    }
+  };
+
+  const restoreSession = async (session: { id: string; serverId: string; archivedAt?: string | null }) => {
+    if (session.serverId !== host.id) return;
+    const r = await desarchivarRpc({ agentId: session.id });
+    if (!r.ok) throw new Error(r.error ?? T.noRecuperada);
+  };
+  const archiveUndo = useSyncExternalStore(archiveUndoStore.subscribe, archiveUndoStore.getPending, archiveUndoStore.getPending);
+  const undoArchive = async () => {
+    const entries = archiveUndoStore.undo();
+    for (const entry of entries) {
+      const job = archive.jobs.find(j => j.serverId === entry.serverId && j.rootId === entry.rootId)
+        ?? { id: entry.rootId, serverId: entry.serverId, rootId: entry.rootId, memberIds: entry.memberIds, status: "queued" as const };
+      archive.undo(job, restoreSession);
     }
   };
 
@@ -982,12 +1001,13 @@ export function SesionesPanel({
       if (!w.sessions.length) virtualRows.push({ kind: "empty", key: `empty:${w.key}` });
     }
   }
-  const archivedRows: ({ key: string; heading: string } | { key: string; session: Sesion; group: string })[] = [];
-  for (const { project, workspace: w } of archivedGroups) {
-    archivedRows.push({ key: `archive:${w.key}`, heading: `${hosts.length > 1 ? (hosts.find(h => h.serverId === w.serverId)?.label || w.serverId) + " · " : ""}${project.projectCustomName || project.projectDisplayName} / ${w.title || w.name}` });
-    for (const session of orderItems(w.archived.filter(s => !archivedSubagents.attached.has(s.clave)), order.groups[sessionGroup(w.key, true)], s => s.clave, "start"))
-      archivedRows.push({ key: session.clave, session, group: sessionGroup(w.key, true) });
-  }
+  const [archiveVisibleCount, setArchiveVisibleCount] = useState(20);
+  const archivedSessions = sortArchivedSessions(
+    archivedGroups.flatMap(({ workspace: w }) => w.archived.filter(s => !archivedSubagents.attached.has(s.clave))),
+  );
+  const visibleArchived = archivedSessions.slice(0, archiveVisibleCount);
+  const archivedRows: { key: string; session: Sesion; group: string }[] =
+    visibleArchived.map(session => ({ key: session.clave, session, group: "archived-flat" }));
   const renderVirtualRow = ({ item }: { item: VisibleRow }) => {
     if (item.kind === "project") {
       const project = item.project;
@@ -1012,6 +1032,7 @@ export function SesionesPanel({
     resetSelection();
     setSelecting(false);
     setArchivesOpen(false);
+    setArchiveVisibleCount(20);
     setRevealed(null);
   };
 
@@ -1259,12 +1280,18 @@ export function SesionesPanel({
           {archivesOpen ? <UndoDeleteToast inline count={deletion.pending.length} errors={deletion.errors}
             theme={theme} onUndo={deferredDelete.undo} onClearErrors={deferredDelete.clearErrors} /> : null}
           {archivesOpen ? <FlatList data={archivedRows} keyExtractor={item => item.key}
-            renderItem={({ item }) => "heading" in item
-              ? <TruncatedTitle name={item.heading} testID="sessions-archive-title" style={{ color: theme.colors.foregroundMuted, fontSize: 12, paddingVertical: 8 }} />
-              : fila(item.session, item.group)}
+            renderItem={({ item }) => fila(item.session, item.group)}
             style={{ flex: 1, minHeight: 0 }} keyboardShouldPersistTaps="handled"
             initialNumToRender={20} maxToRenderPerBatch={20} windowSize={11} removeClippedSubviews={false}
             ListEmptyComponent={<Text style={st.vacio}>{T.noArchived}</Text>}
+            ListFooterComponent={archivedSessions.length > archiveVisibleCount ? <Pressable
+              accessibilityRole="button"
+              onPress={() => setArchiveVisibleCount(count => count + 20)}
+              style={{ minHeight: 44, alignItems: "center", justifyContent: "center" }}>
+              <Text style={{ color: theme.colors.foreground, fontSize: 12 }}>
+                Show more ({archivedSessions.length - archiveVisibleCount} archived)
+              </Text>
+            </Pressable> : null}
             onScrollBeginDrag={() => setRevealed(null)} /> : null}
         </SubagentOverlay>
         </Modal.Content>
@@ -1285,6 +1312,10 @@ export function SesionesPanel({
         bottom={deletion.pending.length || deletion.errors.length ? 84 : 12} /> : null}
       {!archivesOpen ? <UndoDeleteToast count={deletion.pending.length} errors={deletion.errors}
         theme={theme} onUndo={deferredDelete.undo} onClearErrors={deferredDelete.clearErrors} /> : null}
+      {!archivesOpen ? <UndoArchiveToast
+        count={archiveUndo.reduce((total, entry) => total + entry.memberIds.length, 0)}
+        theme={theme} bottom={deletion.pending.length || deletion.errors.length ? 84 : 12}
+        onUndo={() => void undoArchive()} /> : null}
     </DragProvider>
     </SubagentOverlay>
     </View>

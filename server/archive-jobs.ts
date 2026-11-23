@@ -15,6 +15,7 @@ import {
 import {
   archiveJobStateSchema,
   archiveJobStatus,
+  cancelArchiveJob,
   enqueueArchiveJob,
   type ArchiveJobState,
 } from "../shared/archive-jobs.ts";
@@ -251,6 +252,27 @@ export class ArchiveJobQueue {
     return { jobs };
   }
 
+  async cancel(input: RpcInput<typeof cancelArchiveJob>): Promise<{ ok: true; job: ArchiveJobState } | { ok: false; error: string }> {
+    this.load();
+    if (!this.isOwnerServer(input.serverId)) return { ok: false, error: "REMOTE_HOST_UNSUPPORTED" };
+    const job = [...this.jobs.values()].find(
+      (entry) => entry.serverId === input.serverId && entry.rootId === input.agentId,
+    );
+    if (!job) return { ok: false, error: "No such archive job. Nothing to undo." };
+    if (job.status === "queued" || job.status === "running") {
+      job.controller?.abort();
+      job.status = "cancelled";
+      job.error = undefined;
+      job.updatedAt = new Date(this.now()).toISOString();
+      try {
+        await this.persist();
+      } catch (error) {
+        return { ok: false, error: error instanceof Error ? error.message : String(error) };
+      }
+    }
+    return { ok: true, job: this.snapshot(job) };
+  }
+
   private run(job: StoredJob): void {
     const paseo = this.paseo;
     if (!paseo) return;
@@ -396,6 +418,10 @@ export function registerArchiveJobs(server: PluginServerContext): () => Promise<
   server.handle(archiveJobStatus, (input, context: PluginHandlerContext) => {
     const queue = ensureQueue(context);
     return queue.status(input);
+  });
+  server.handle(cancelArchiveJob, (input, context: PluginHandlerContext) => {
+    const queue = ensureQueue(context);
+    return queue.cancel(input);
   });
   return async () => {
     await sharedQueue?.stop();
