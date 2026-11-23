@@ -322,7 +322,14 @@ function useArchivedSessions(
     let alive = true;
     setState(prev => ({ ...prev, loading: true }));
     // Offline hosts surface through catalogs/notices, never through a direct agent request.
-    getPaseoClient(serverId).agents.list({
+    let client;
+    try { client = getPaseoClient(serverId); }
+    catch (error) {
+      console.error(`[sesiones] could not reach ${host} for archived sessions`, error);
+      setState(prev => ({ ...prev, loading: false }));
+      return undefined;
+    }
+    client.agents.list({
       filter: { includeArchived: true, statuses: ["closed"] },
       sort: [{ key: "updated_at", direction: "desc" }],
       page: { limit },
