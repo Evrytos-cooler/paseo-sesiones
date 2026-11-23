@@ -321,6 +321,7 @@ function useArchivedSessions(
     const vida = new AbortController();
     let alive = true;
     setState(prev => ({ ...prev, loading: true }));
+    // Offline hosts surface through catalogs/notices, never through a direct agent request.
     getPaseoClient(serverId).agents.list({
       filter: { includeArchived: true, statuses: ["closed"] },
       sort: [{ key: "updated_at", direction: "desc" }],
@@ -370,7 +371,7 @@ function Fuente({
 }) {
   const sesiones = useSesionesDeHost(serverId, host, activo);
   const catalog = useCatalog(serverId, activo, refresh);
-  const archived = useArchivedSessions(serverId, host, archivesOpen, archiveLimit);
+  const archived = useArchivedSessions(serverId, host, archivesOpen && activo, archiveLimit);
   useEffect(() => onCambio(serverId, sesiones), [serverId, sesiones, onCambio]);
   useEffect(() => onArchived(serverId, archived), [serverId, archived, onArchived]);
   useEffect(() => onCatalog(serverId, catalog), [serverId, catalog, onCatalog]);
