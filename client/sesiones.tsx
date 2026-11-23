@@ -322,7 +322,7 @@ function useArchivedSessions(
     let alive = true;
     setState(prev => ({ ...prev, loading: true }));
     getPaseoClient(serverId).agents.list({
-      filter: { includeArchived: true },
+      filter: { includeArchived: true, statuses: ["closed"] },
       sort: [{ key: "updated_at", direction: "desc" }],
       page: { limit },
       signal: vida.signal,
