@@ -264,7 +264,13 @@ function useSesionesDeHost(
       };
       await Promise.all([worker(), worker(), worker(), worker()]);
     };
-    const connect = () => { void getPaseoClient(serverId).agents
+    const connect = () => { let client;
+      try { client = getPaseoClient(serverId); }
+      catch (error) {
+        if (!vida.signal.aborted) { console.error(`[sesiones] could not reach ${host}`, error); retrySubscription = setTimeout(connect, 2000); }
+        return;
+      }
+      void client.agents
       .list({ ...options, subscribe: {}, page: { limit: 200 } })
       .then((result) => {
         if (vida.signal.aborted) {
