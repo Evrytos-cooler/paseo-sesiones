@@ -83,7 +83,7 @@ English or Spanish. If neither is among them, it shows in English.
 
 The panel reads session and model information from connected hosts, and saves collapsed-group preferences on its host. On mobile, swipe left for Archive and Delete; on desktop, right-click a session for the same menu. Delete requires confirmation and permanently removes the session. Archived sessions offer Delete only. Deletion is restricted to the host owning the plugin panel; archive targets the session's own host.
 
-New session asks only for the session name, then opens an empty Codex GPT-6.1 Sol (`codex/gpt-6.1-sol`) session in the selected project directory or current workspace. It does not send an initial prompt. Opening an archived session restores it first. Favorites are no longer shown or used for sorting.
+New session asks only for the session name, then opens an empty Antigravity session in the selected project directory or current workspace. It does not send an initial prompt. Opening an archived session restores it first. Favorites are no longer shown or used for sorting.
 
 ## Limitations
 

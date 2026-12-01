@@ -87,12 +87,13 @@ export function CreationDialog({
     const preferred =
       intent.kind === "session"
         ? defaults.values.providers[identity(serverId, intent.workspace.id)]
-        : "codex";
+        : "antigravity";
     setProvider(
       (intent.kind === "session"
-        ? providers.find((p) => p.provider === "pi-codex")?.provider
+        ? providers.find((p) => p.provider === "antigravity")?.provider
         : undefined) ||
       providers.find((p) => p.provider === preferred)?.provider ||
+        providers.find((p) => p.provider === "antigravity")?.provider ||
         providers.find((p) => p.provider === "codex")?.provider ||
         providers[0].provider,
     );
