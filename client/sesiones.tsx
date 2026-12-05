@@ -46,6 +46,7 @@ import { usePreferences } from "./use-preferences";
 import { useWorkspaceDefaults } from "./use-workspace-defaults";
 import { createSharedSource } from "./shared-source";
 import { createBootstrapDelivery } from "./directory-bootstrap";
+import { createActiveDirectoryController, hasMissingWorkspaceSession } from "./active-directory";
 import { SectionToggle } from "./section-toggle";
 import { TruncatedTitle } from "./truncated-title";
 import { hierarchyAppearance } from "./hierarchy-appearance";
@@ -187,82 +188,117 @@ function tinte(color: string, alfa: string): string {
 interface HostDirectoryState {
   map: Map<string, Sesion>;
 }
+interface AgentSourceEntry {
+  source: ReturnType<typeof createSharedSource<HostDirectoryState>>;
+  reconcile?: () => void;
+}
 const EMPTY_DIRECTORY: HostDirectoryState = { map: new Map() };
-const agentSources = new Map<string, ReturnType<typeof createSharedSource<HostDirectoryState>>>();
-export function stopAgentSources() { agentSources.forEach(source => source.dispose()); agentSources.clear(); }
+const agentSources = new Map<string, AgentSourceEntry>();
+export function stopAgentSources() { agentSources.forEach(entry => entry.source.dispose()); agentSources.clear(); }
 // Una suscripción al directorio de agentes por cada host conectado en la app.
 // getPaseoClient reutiliza la conexión de la app: no hace falta el plugin en los otros daemons.
 // The full directory loads through a small parallel page pipeline so mobile first paint
-// stays responsive while every page still arrives; live updates merge into the same map.
+// stays responsive while every page still arrives; live updates merge into the same map,
+// and completed snapshots prune sessions archived or deleted while disconnected.
 function useSesionesDeHost(
   serverId: string,
   host: string,
   activo: boolean,
+  refresh: number,
+  catalog: Catalog,
 ): Map<string, Sesion> {
-  const source = useMemo(() => {
-    let source = agentSources.get(serverId);
-    if (!source) { source = createSharedSource(EMPTY_DIRECTORY); agentSources.set(serverId, source); }
-    return source;
+  const entry = useMemo(() => {
+    let existing = agentSources.get(serverId);
+    if (!existing) {
+      existing = { source: createSharedSource(EMPTY_DIRECTORY) };
+      agentSources.set(serverId, existing);
+    }
+    return existing;
   }, [serverId]);
-  const directory = useSyncExternalStore(source.subscribe, source.getSnapshot, source.getSnapshot);
-  const setDirectory = source.update;
-  const mergePage = useCallback((entries: readonly { agent: Snapshot; project?: Lugar }[]) => {
-    setDirectory(prev => {
-      const m = new Map(prev.map);
-      for (const { agent, project } of entries)
-        if (agent.internal) m.delete(agent.id);
-        else m.set(agent.id, aSesion(agent, serverId, host, project, prev.map.get(agent.id)));
-      return { map: m };
-    });
-  }, [serverId, host, setDirectory]);
-  const mergeUpdate = useCallback((u: { kind: "upsert"; agent: Snapshot; project?: Lugar } | { kind: "remove"; agentId: string }) => {
-    setDirectory(prev => {
-      const m = new Map(prev.map);
-      if (u.kind === "upsert") {
-        if (u.agent.internal) m.delete(u.agent.id);
-        else m.set(u.agent.id, aSesion(u.agent, serverId, host, u.project, prev.map.get(u.agent.id)));
-      } else m.delete(u.agentId);
-      return { map: m };
-    });
-  }, [serverId, host, setDirectory]);
+  const directory = useSyncExternalStore(entry.source.subscribe, entry.source.getSnapshot, entry.source.getSnapshot);
+  const setDirectory = entry.source.update;
   useEffect(() => {
     if (!activo) return undefined;
-    return source.retain(() => {
+    return entry.source.retain(() => {
     const vida = new AbortController();
+    const controller = createActiveDirectoryController<Snapshot, Lugar, Sesion>(
+      (agent, project, previous) => aSesion(agent, serverId, host, project, previous),
+    );
     let soltar: (() => void) | undefined;
     let owned: { release(): Promise<void> } | undefined;
     let retrySubscription: ReturnType<typeof setTimeout> | undefined;
+    let reconciling = false;
     const options = {
+      scope: "active" as const,
       signal: vida.signal,
     };
-    const loadRest = async (startCursor: string | null | undefined) => {
-      if (!startCursor) return;
-      let cursor: string | null | undefined = startCursor;
-      const waiters: (() => void)[] = [];
-      let running = 0;
-      const worker = async () => {
-        for (;;) {
-          if (running >= 4) { await new Promise<void>(resolve => waiters.push(resolve)); continue; }
-          const next = cursor;
-          cursor = undefined;
-          if (!next) return;
-          running++;
-          try {
-            const page = await getPaseoClient(serverId).agents.list({ ...options, page: { limit: 200, cursor: next } });
-            if (!vida.signal.aborted) {
-              mergePage(page.entries);
-              cursor = page.pageInfo.hasMore ? page.pageInfo.nextCursor : undefined;
+    const clearNotices = (ids: readonly string[]) => {
+      for (const id of ids) approvalNotices.remove(serverId, id);
+    };
+    const commit = (map: Map<string, Sesion>) => setDirectory({ map });
+    const loadRest = async (startCursor: string | null | undefined, gen: number) => {
+      let failed = false;
+      if (startCursor) {
+        let cursor: string | null | undefined = startCursor;
+        const waiters: (() => void)[] = [];
+        let running = 0;
+        const worker = async () => {
+          for (;;) {
+            if (running >= 4) { await new Promise<void>(resolve => waiters.push(resolve)); continue; }
+            const next = cursor;
+            cursor = undefined;
+            if (!next) return;
+            running++;
+            try {
+              const page = await getPaseoClient(serverId).agents.list({ ...options, page: { limit: 200, cursor: next } });
+              if (!vida.signal.aborted) {
+                const { map, removedIds } = controller.mergePage(gen, page.entries);
+                clearNotices(removedIds);
+                commit(map);
+                cursor = page.pageInfo.hasMore ? page.pageInfo.nextCursor : undefined;
+              }
+            } catch (error) {
+              failed = true;
+              if (!vida.signal.aborted) console.error(`[sesiones] could not load a page of ${host}`, error);
+              return;
+            } finally {
+              running--;
+              waiters.shift()?.();
             }
-          } catch (error) {
-            if (!vida.signal.aborted) console.error(`[sesiones] could not load a page of ${host}`, error);
-            return;
-          } finally {
-            running--;
-            waiters.shift()?.();
           }
-        }
-      };
-      await Promise.all([worker(), worker(), worker(), worker()]);
+        };
+        await Promise.all([worker(), worker(), worker(), worker()]);
+      }
+      if (vida.signal.aborted || failed) {
+        controller.abortSnapshot(gen);
+        return;
+      }
+      const { map, prunedIds } = controller.finishSnapshot(gen);
+      clearNotices(prunedIds);
+      commit(map);
+    };
+    const handleSnapshot = (page: { entries: readonly { agent: Snapshot; project?: Lugar }[]; pageInfo: { hasMore?: boolean; nextCursor?: string | null } }) => {
+      const { gen, map, removedIds } = controller.beginSnapshot(page.entries);
+      clearNotices(removedIds);
+      commit(map);
+      void loadRest(page.pageInfo.hasMore ? page.pageInfo.nextCursor : undefined, gen);
+    };
+    entry.reconcile = () => {
+      if (reconciling || vida.signal.aborted) return;
+      let client;
+      try { client = getPaseoClient(serverId); } catch { return; }
+      reconciling = true;
+      void client.agents
+        .list({ ...options, page: { limit: 200 } })
+        .then((page) => {
+          if (!vida.signal.aborted) handleSnapshot(page);
+        })
+        .catch((error) => {
+          if (!vida.signal.aborted) console.error(`[sesiones] could not reconcile ${host}`, error);
+        })
+        .finally(() => {
+          reconciling = false;
+        });
     };
     const connect = () => { let client;
       try { client = getPaseoClient(serverId); }
@@ -279,8 +315,7 @@ function useSesionesDeHost(
         }
         owned = result.subscription;
         const bootstrap = createBootstrapDelivery(result, page => {
-          mergePage(page.entries);
-          void loadRest(page.pageInfo.nextCursor);
+          handleSnapshot(page);
         });
         soltar = result.subscription.subscribe({
           snapshot: bootstrap.snapshot,
@@ -289,7 +324,11 @@ function useSesionesDeHost(
             const u = message.payload;
             if (u.kind === "upsert") approvalNotices.upsert(serverId, host, u.agent);
             else approvalNotices.remove(serverId, u.agentId);
-            mergeUpdate(u.kind === "upsert" ? u : { kind: "remove", agentId: u.agentId });
+            const { map, removedId } = controller.applyUpdate(
+              u.kind === "upsert" ? u : { kind: "remove", agentId: u.agentId },
+            );
+            if (removedId) approvalNotices.remove(serverId, removedId);
+            commit(map);
           },
         });
         bootstrap.finish();
@@ -302,13 +341,38 @@ function useSesionesDeHost(
       }); };
     connect();
     return () => {
+      entry.reconcile = undefined;
       if (retrySubscription) clearTimeout(retrySubscription);
       vida.abort();
       soltar?.();
       void owned?.release().catch(() => {});
     };
     });
-  }, [serverId, host, activo, source, mergePage, mergeUpdate]);
+  }, [serverId, host, activo, entry, setDirectory]);
+
+  useEffect(() => {
+    if (activo && refresh > 0) entry.reconcile?.();
+  }, [activo, refresh, entry]);
+
+  // If a temporary workspace (such as an archiveOnFinish scheduled run) disappears from the
+  // active workspace catalog while a cached session still points to it, reconcile once against
+  // the daemon so missed agent_update remove events cannot leave ghost archived sessions behind.
+  const missingWorkspaceSignature = useMemo(() => {
+    if (!activo || !catalog.loaded) return "";
+    const activeWorkspaceIds = new Set(catalog.workspaces.map(w => w.id));
+    if (!hasMissingWorkspaceSession(directory.map.values(), activeWorkspaceIds)) return "";
+    return [...new Set(
+      [...directory.map.values()]
+        .map(s => s.workspaceId)
+        .filter((wid): wid is string => Boolean(wid && !activeWorkspaceIds.has(wid))),
+    )].sort().join(",");
+  }, [activo, catalog.loaded, catalog.workspaces, directory.map]);
+
+  useEffect(() => {
+    if (!missingWorkspaceSignature) return undefined;
+    const timer = setTimeout(() => entry.reconcile?.(), 300);
+    return () => clearTimeout(timer);
+  }, [missingWorkspaceSignature, entry]);
 
   return directory.map;
 }
@@ -382,8 +446,8 @@ function Fuente({
   onCatalog: (serverId: string, catalog: Catalog) => void;
   onArchived: (serverId: string, archived: { sesiones: Map<string, Sesion>; hasMore: boolean; loading: boolean }) => void;
 }) {
-  const sesiones = useSesionesDeHost(serverId, host, activo);
   const catalog = useCatalog(serverId, activo, refresh);
+  const sesiones = useSesionesDeHost(serverId, host, activo, refresh, catalog);
   const archived = useArchivedSessions(serverId, host, archivesOpen && activo, archiveLimit);
   useEffect(() => onCambio(serverId, sesiones), [serverId, sesiones, onCambio]);
   useEffect(() => onArchived(serverId, archived), [serverId, archived, onArchived]);
