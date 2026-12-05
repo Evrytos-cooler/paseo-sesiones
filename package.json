@@ -5,7 +5,7 @@
   "description": "Paseo plugin that shows your agents grouped by what they need from you and opens any of them in one click, archived ones included.",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/sPablorc/paseo-sesiones.git"
+    "url": "git+https://github.com/Evrytos-cooler/paseo-sesiones.git"
   },
   "files": [
     "paseo-plugin.json",
